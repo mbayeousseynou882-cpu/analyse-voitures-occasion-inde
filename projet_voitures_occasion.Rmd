@@ -1,0 +1,1490 @@
+---
+title: "Projet d'analyse de données : annonces de voitures d'occasion en Inde"
+subtitle: "M1 ISIFAR, Université Paris Cité"
+author: "Thierno Ibrahima Bah et Ousseynou Mbaye"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+  - \usepackage{booktabs}
+  - \usepackage{float}
+---
+
+```{r setup1, include=FALSE}
+# 1. Crée le dossier "exports" s'il n'existe pas encore
+dir.create("exports/graphiques", recursive = TRUE, showWarnings = FALSE)
+dir.create("exports/tables", recursive = TRUE, showWarnings = FALSE)
+
+# 2. Enregistre AUTOMATIQUEMENT tous les graphiques du Rmd en PNG haute qualité
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.path = "exports/graphiques/",
+  dev = "png",
+  dpi = 300
+)
+
+# 3. Petite fonction simple pour enregistrer n'importe quel tableau en 1 mot
+sauver_table <- function(tableau, nom_fichier) {
+  if (inherits(tableau, "table") || is.matrix(tableau)) {
+    tableau <- as.data.frame.matrix(tableau)
+  }
+  write.csv2(tableau, file = paste0("exports/tables/", nom_fichier, ".csv"))
+}
+
+```
+
+```{r setup, include=FALSE}
+# Options générales des chunks : code affiché, pas de messages, taille des figures
+knitr::opts_chunk$set(
+  echo = TRUE,            # le code est affiché dans le rapport
+  message = FALSE,        # pas de messages de packages
+  warning = FALSE,        # pas d'avertissements
+  fig.width = 7.5,        # largeur par défaut des figures (pouces)
+  fig.height = 4.2,       # hauteur par défaut des figures (pouces)
+  out.width = "90%",      # largeur d'affichage des figures
+  fig.align = "center",   # figures centrées
+  fig.pos = "H"           # figures placées juste après le code (PDF)
+)
+
+# Virgule décimale dans les affichages automatiques (tableaux et sorties)
+options(OutDec = ",")
+```
+
+# Description des données
+
+## Origine et contenu
+
+Les données proviennent du fichier `car details v4.csv` du jeu de données « Vehicle dataset », publié sur Kaggle (<https://www.kaggle.com/datasets/nehalbirla/vehicle-dataset-from-cardekho>). Ce fichier a été constitué par extraction automatique d'annonces de voitures d'occasion vendues en Inde, en partie sur le site CarDekho. Nous l'avons renommé `voitures.csv`, sans modifier son contenu. Chaque ligne est une annonce, donc une voiture, décrite par son prix de vente en roupies indiennes (INR), son âge, son kilométrage, son carburant, sa boîte de vitesses, son lieu de vente et ses caractéristiques techniques (moteur, dimensions).
+
+Les packages sont chargés automatiquement au début du document, puis le fichier est lu dans le répertoire du .Rmd.
+
+```{r packages}
+# Chargement (et installation si besoin) de tous les packages utilisés dans le rapport
+pacman::p_load(
+  dplyr, tidyr, readr, forcats, stringr,  # manipulation des tableaux (tidyverse)
+  knitr,                                  # tableaux mis en forme (kable)
+  ggplot2, ggrepel                        # graphiques (ggrepel : étiquettes qui ne se chevauchent pas)
+)
+```
+
+```{r fonctions}
+# Mise en forme à la française : virgule décimale et espace insécable entre milliers
+fr <- function(x, d = 2) formatC(x, format = "f", digits = d, big.mark = " ", decimal.mark = ",")
+
+# Écart-type empirique du cours (division par n)
+sigma_n <- function(x) sqrt(mean((x - mean(x))^2))
+
+# Coefficient d'asymétrie du cours : gamma1 = moment centré d'ordre 3 / sigma^3
+asym <- function(x) mean((x - mean(x))^3) / sigma_n(x)^3
+
+# Coefficient d'aplatissement du cours : gamma2 = moment centré d'ordre 4 / sigma^4 - 3
+aplat <- function(x) mean((x - mean(x))^4) / sigma_n(x)^4 - 3
+
+# Formatage d'une p-value : valeur exacte si elle n'est pas minuscule
+fr_p <- function(p) ifelse(p < 0.0001, "< 0,0001", fr(p, 4))
+```
+
+```{r import}
+# Lecture du fichier de données (placé dans le même dossier que ce .Rmd)
+data <- read_csv("voitures.csv")
+```
+
+Le jeu de données contient **`r nrow(data)` observations** et **`r ncol(data)` variables**.
+
+## Les variables
+
+Le tableau suivant décrit les variables que nous utilisons, avec leur nature. Une variable quantitative est continue si elle peut prendre toutes les valeurs d'un intervalle (prix, kilométrage...) et discrète si elle ne prend que des valeurs entières isolées.
+
+```{r tableau-variables}
+# Description des variables étudiées : nom, signification (unité) et nature
+variables <- tibble(
+  Variable = c("Price", "Year", "Kilometer", "Fuel Type", "Transmission", "Drivetrain",
+               "Engine", "Max Power", "Max Torque", "Length, Width, Height",
+               "Fuel Tank Capacity"),
+  Signification = c(
+    "Prix de vente (roupies indiennes, INR) : variable à expliquer",
+    "Année de fabrication (liée à l'âge de la voiture)",
+    "Distance déjà parcourue (km)",
+    "Carburant utilisé (Diesel, Petrol = essence, CNG = gaz naturel...)",
+    "Boîte de vitesses (Manual = manuelle, Automatic = automatique)",
+    "Roues motrices : FWD = avant, RWD = arrière, AWD = les quatre",
+    "Cylindrée : volume des cylindres du moteur (cm³)",
+    "Puissance maximale (bhp) ; le texte contient aussi le régime moteur (rpm)",
+    "Couple maximal (Nm) ; le texte contient aussi le régime moteur (rpm)",
+    "Longueur, largeur et hauteur du véhicule (mm)",
+    "Capacité du réservoir (litres)"
+  ),
+  Nature = c("quantitative continue", "quantitative discrète", "quantitative continue",
+             "qualitative nominale", "qualitative nominale", "qualitative nominale",
+             "quantitative continue", "quantitative continue", "quantitative continue",
+             "quantitatives continues", "quantitative continue")
+)
+
+# Affichage du tableau au format « pipe » : pandoc passe à la ligne dans la colonne de texte long
+kable(variables, format = "pipe", align = c("l", "l", "l"),
+      caption = "Variables étudiées")
+
+```
+
+Les autres variables ne sont pas analysées en détail : `Make` et `Model` (marque et modèle, qualitatives nominales), `Location` (ville de vente), `Color` (couleur), `Owner` (nombre de propriétaires successifs), `Seller Type` (type de vendeur) et `Seating Capacity` (nombre de places).
+
+## Valeurs manquantes
+
+```{r valeurs-manquantes}
+# Nombre de valeurs manquantes par variable (seules les variables concernées sont gardées)
+manquantes <- data %>%
+  summarise(across(everything(), ~ sum(is.na(.x)))) %>%   # comptage des NA par colonne
+  pivot_longer(everything(), names_to = "Variable", values_to = "Nombre de NA") %>%  # une ligne par variable
+  filter(`Nombre de NA` > 0)                               # on retire les variables complètes
+
+# Nombre et part de lignes ayant au moins une valeur manquante
+n_lignes_na <- sum(!complete.cases(data))                  # lignes avec au moins un NA
+part_lignes_na <- 100 * n_lignes_na / nrow(data)           # en pourcentage
+
+# Les quatre variables « dimensions et places » manquent-elles sur les mêmes lignes ?
+na_dim <- is.na(data$Length)                               # lignes sans longueur
+memes_lignes <- all(na_dim == is.na(data$Width) & na_dim == is.na(data$Height) &
+                      na_dim == is.na(data$`Seating Capacity`))   # même motif pour les trois autres
+
+# Affichage du tableau des variables incomplètes
+kable(manquantes, caption = "Variables contenant des valeurs manquantes", booktabs = TRUE)
+```
+
+`r nrow(manquantes)` variables sont incomplètes (tableau ci-dessus), toutes décrivant les caractéristiques techniques du véhicule. Au total, **`r n_lignes_na` voitures sur `r nrow(data)`**, soit `r fr(part_lignes_na, 1)` % des lignes, ont au moins une valeur manquante. `r if (memes_lignes) paste0("La longueur, la largeur, la hauteur et le nombre de places manquent sur les mêmes ", sum(na_dim), " lignes : les manquants sont regroupés, ce qui limite le nombre de lignes concernées.") else ""`
+
+Avant de supprimer ces lignes, nous vérifions que leur disparition ne déforme pas l'échantillon : nous comparons les voitures avec et sans manquants.
+
+```{r comparaison-manquants}
+# Comparaison des voitures avec valeurs manquantes (TRUE) et complètes (FALSE)
+comp_na <- data %>%
+  mutate(Avec_NA = !complete.cases(data)) %>%               # indicateur de ligne incomplète
+  group_by(Avec_NA) %>%                                     # un groupe par statut
+  summarise(
+    Effectif = n(),                                         # nombre de voitures
+    `Prix médian` = median(Price),                          # prix médian du groupe
+    `Année médiane` = median(Year),                         # année médiane du groupe
+    `Kilométrage médian` = median(Kilometer)                # kilométrage médian du groupe
+  )
+
+# Affichage : nombres sans séparateur de milliers pour l'année
+comp_na %>%
+  mutate(across(c(Effectif, `Prix médian`, `Kilométrage médian`), ~ fr(.x, 0)),
+         `Année médiane` = as.character(`Année médiane`)) %>%   # l'année n'est pas formatée comme un montant
+  kable(caption = "Voitures avec (TRUE) et sans (FALSE) valeur manquante", booktabs = TRUE)
+```
+
+Les voitures à valeurs manquantes ne sont pas un échantillon au hasard : leur année médiane est `r comp_na$"Année médiane"[2]` contre `r comp_na$"Année médiane"[1]` pour les voitures complètes, leur prix médian `r fr(comp_na$"Prix médian"[2], 0)` INR contre `r fr(comp_na$"Prix médian"[1], 0)` INR, et leur kilométrage médian `r fr(comp_na$"Kilométrage médian"[2], 0)` km contre `r fr(comp_na$"Kilométrage médian"[1], 0)` km. Ce sont donc plutôt des voitures plus anciennes, moins chères et plus utilisées.
+
+**Décision.** Nous supprimons ces `r n_lignes_na` lignes : elles ne représentent que `r fr(part_lignes_na, 1)` % des données, et remplacer des caractéristiques techniques par des valeurs estimées sortirait du cours. Cette suppression a un coût que nous assumons : les résultats qui suivent décrivent les voitures dont la fiche technique est complète, donc un peu plus récentes et plus chères que l'ensemble des annonces.
+
+# Objectifs de l'analyse
+
+Nous voulons comprendre **quels facteurs expliquent le prix d'une voiture d'occasion** en Inde : son âge, son kilométrage, sa puissance, sa boîte de vitesses, son carburant. Chaque analyse demandée apporte une réponse partielle à cette question :
+
+- **Analyse univariée du prix** : connaître la forme de sa distribution et la présence de prix extrêmes, ce qui décide de la transformation à appliquer avant de modéliser.
+- **Analyse univariée du carburant** : connaître la composition du parc et repérer les modalités trop rares pour être étudiées.
+- **Régression linéaire simple** du prix sur la puissance, avec analyse des résidus : mesurer l'effet de la puissance et vérifier si le modèle linéaire est valide.
+- **Deux variables qualitatives** (boîte de vitesses et roues motrices) : savoir si ces deux caractéristiques mécaniques sont liées.
+- **Une variable qualitative et une quantitative** (boîte de vitesses et puissance) : savoir si les voitures automatiques sont des voitures plus puissantes.
+- **Modèle linéaire multiple** : mesurer l'effet de chaque facteur sur le prix, les autres étant fixés, et quantifier la part de prix ainsi expliquée.
+- **Analyse en composantes principales** : résumer dix variables quantitatives par quelques axes et repérer les variables redondantes.
+- **Classification non supervisée** (hiérarchique et k-means) : découvrir des groupes de voitures semblables et comparer les deux méthodes.
+
+# Préparation des données
+
+## Mise en forme des variables techniques
+
+Les variables `Engine`, `Max Power` et `Max Torque` sont stockées sous forme de texte, ce qui empêche tout calcul.
+
+```{r apercu-irregularites}
+# Cinq lignes tirées au hasard pour montrer le format du texte (graine fixée pour reproduire)
+set.seed(2026)                                                 # graine du tirage aléatoire
+data %>%
+  select(Engine, `Max Power`, `Max Torque`) %>%                # les trois variables concernées
+  slice_sample(n = 5) %>%                                      # tirage de cinq lignes
+  kable(caption = "Format du texte dans Engine, Max Power et Max Torque", booktabs = TRUE)
+```
+
+Chaque valeur est un nombre suivi d'une unité (cm³, bhp, Nm), et pour la puissance et le couple d'un régime moteur (rpm). Nous ne gardons que le nombre principal. Nous ne conservons pas les régimes moteur : ils ne caractérisent pas la voiture elle-même, et deux lignes seulement les ont manquants alors que la puissance et le couple sont présents, ce qui nous aurait fait supprimer ces lignes sans raison.
+
+```{r extraction-numerique}
+data <- data %>%
+  separate_wider_delim(cols = Engine, delim = " ", names = c("Engine", NA)) %>%  # on garde le nombre, on écarte l'unité
+  mutate(
+    Engine = as.numeric(Engine),                                      # cylindrée en nombre
+    Max_Power_bhp = as.numeric(str_extract(`Max Power`, "^[0-9.]+")), # nombre au début du texte de puissance
+    Max_Torque_Nm = as.numeric(str_extract(`Max Torque`, "^[0-9.]+")) # nombre au début du texte de couple
+  ) %>%
+  select(-`Max Power`, -`Max Torque`)                                 # suppression des textes d'origine
+```
+
+## Suppression des valeurs manquantes
+
+Nous supprimons les lignes incomplètes, car il en reste suffisamment (`r nrow(data) - n_lignes_na` voitures) pour que l'analyse reste fiable, et car les remplacer par une valeur estimée sortirait du cours.
+
+```{r suppression-manquants}
+# Suppression des lignes contenant au moins une valeur manquante
+data <- data %>% drop_na()
+```
+
+## Valeurs incohérentes
+
+Une valeur peut être présente mais impossible. Nous cherchons ces valeurs sur le kilométrage et sur l'année, car ce sont des variables qui peuvent contenir des fautes de saisie. Pour juger un kilométrage, nous le rapportons à l'âge de la voiture, avec l'année suivant la plus récente du fichier comme année de référence.
+
+```{r valeurs-incoherentes}
+# Année de référence : année qui suit la plus récente du fichier
+annee_ref <- max(data$Year) + 1
+
+# Kilométrage moyen par an de chaque voiture
+data <- data %>% mutate(Km_par_an = Kilometer / (annee_ref - Year))
+
+# Les six voitures qui roulent le plus par an
+plus_roulees <- data %>%
+  arrange(desc(Km_par_an)) %>%                                   # tri décroissant
+  slice(1:6) %>%                                                 # six premières lignes
+  transmute(Marque = Make, Modèle = Model, Année = as.character(Year),
+            Kilométrage = fr(Kilometer, 0), `Km par an` = fr(Km_par_an, 0),
+            Prix = fr(Price, 0))                                 # mise en forme
+
+# Les cinq voitures les plus anciennes
+plus_anciennes <- data %>%
+  arrange(Year) %>%                                              # tri croissant sur l'année
+  slice(1:5) %>%                                                 # cinq premières lignes
+  transmute(Marque = Make, Modèle = Model, Année = as.character(Year),
+            Kilométrage = fr(Kilometer, 0), Prix = fr(Price, 0)) # mise en forme
+
+# Affichage des deux tableaux
+kable(plus_roulees, align = "lllrrr", caption = "Kilométrage annuel moyen le plus élevé", booktabs = TRUE)
+kable(plus_anciennes, align = "lllrr", caption = "Voitures les plus anciennes", booktabs = TRUE)  # tableau des plus anciennes
+```
+
+Le kilométrage annuel passe brutalement de `r fr(sort(data$Km_par_an, decreasing = TRUE)[3], 0)` km à `r fr(sort(data$Km_par_an, decreasing = TRUE)[4], 0)` km entre la troisième et la quatrième voiture. Les trois premières ne sont pas crédibles : une Renault Duster à 2 000 000 km pour 450 000 INR, une Hyundai Verna dont le kilométrage (925 000) est exactement égal au prix, donc probablement recopié par erreur, et une Hyundai Creta à 440 000 km vendue 1 240 000 INR, un prix plus compatible avec une voiture ayant beaucoup moins roulé. Côté année, une Mercedes de 1988 est isolée : la suivante date de 2006. Nous la supprimons aussi, car l'année est vraisemblablement fausse et cette voiture pèserait seule sur les analyses faisant intervenir l'âge. Ces quatre voitures ne représentent que `r fr(100 * 4 / nrow(data), 2)` % de l'échantillon ; les garder fausserait les moyennes, les corrélations et l'ACP.
+
+```{r suppression-incoherentes}
+# Suppression des voitures à plus de 60 000 km par an (les trois voitures incohérentes)
+# et de la voiture d'avant 2000 (la seule, l'année suivante étant 2006)
+data <- data %>%
+  filter(Km_par_an <= 60000, Year >= 2000) %>%                   # conservation des voitures cohérentes
+  select(-Km_par_an)                                             # la variable intermédiaire n'est plus utile
+```
+
+## Types des variables
+
+Les variables qualitatives sont converties en facteurs, et les noms contenant des espaces sont remplacés par des noms avec tiret bas.
+
+```{r types}
+data <- data %>%
+  mutate(
+    Make = as_factor(Make),                       # marque
+    Fuel_Type = as_factor(`Fuel Type`),           # carburant
+    Transmission = as_factor(Transmission),       # boîte de vitesses
+    Location = as_factor(Location),               # ville
+    Color = as_factor(Color),                     # couleur
+    Owner = as_factor(Owner),                     # nombre de propriétaires
+    Seller_Type = as_factor(`Seller Type`),       # type de vendeur
+    Drivetrain = as_factor(Drivetrain),           # roues motrices
+    Fuel_Tank_Capacity = `Fuel Tank Capacity`,    # renommage sans espaces
+    Seating_Capacity = `Seating Capacity`         # renommage sans espaces
+  ) %>%
+  select(-`Fuel Type`, -`Seller Type`, -`Fuel Tank Capacity`, -`Seating Capacity`)  # anciennes colonnes
+```
+
+Le jeu de données final contient **`r nrow(data)` voitures** et **`r ncol(data)` variables**, sans aucune valeur manquante. Les années vont de `r min(data$Year)` à `r max(data$Year)`.
+
+# Analyse univariée
+
+## Variable quantitative continue : le prix (`Price`)
+
+Le prix est la variable que nous cherchons à expliquer. Il est exprimé en roupies indiennes (INR). Nous le résumons d'abord par un tableau d'indicateurs, calculés avec les définitions du cours (variance et écart-type avec division par $n$).
+
+### Tableau d'indicateurs
+
+```{r indicateurs-prix}
+# Prix de toutes les voitures, extraits sous forme de vecteur
+prix <- data$Price
+
+# Indicateurs de position
+moyenne_prix <- mean(prix)                       # moyenne
+mediane_prix <- unname(quantile(prix, 0.5, type = 1))   # médiane = quantile d'ordre 1/2 du cours
+q1_prix <- unname(quantile(prix, 0.25, type = 1)) # premier quartile (inverse généralisé du cours)
+q3_prix <- unname(quantile(prix, 0.75, type = 1)) # troisième quartile
+
+# Indicateurs de dispersion
+etendue_prix <- diff(range(prix))                # étendue = maximum - minimum
+iqr_prix <- q3_prix - q1_prix                    # écart interquartile
+variance_prix <- sigma_n(prix)^2                 # variance (division par n)
+ecart_type_prix <- sigma_n(prix)                 # écart-type (division par n)
+
+# Indicateurs de forme
+asym_prix <- asym(prix)                          # coefficient d'asymétrie gamma1
+aplat_prix <- aplat(prix)                        # coefficient d'aplatissement gamma2
+
+# Valeurs dans l'ordre d'affichage du tableau
+valeurs_prix <- c(length(prix), min(prix), q1_prix, mediane_prix, moyenne_prix, q3_prix,
+                  max(prix), etendue_prix, iqr_prix, variance_prix, ecart_type_prix,
+                  asym_prix, aplat_prix)
+
+# Nombre de décimales affichées pour chaque indicateur
+decimales_prix <- c(rep(0, 11), 3, 3)
+
+# Tableau d'indicateurs
+tibble(
+  Indicateur = c("Effectif", "Minimum", "1er quartile", "Médiane", "Moyenne", "3e quartile",
+                 "Maximum", "Étendue", "Écart interquartile", "Variance (INR²)",
+                 "Écart-type (INR)", "Asymétrie (γ1)", "Aplatissement (γ2)"),
+  Valeur = mapply(fr, valeurs_prix, decimales_prix)   # chaque valeur avec son nombre de décimales
+) %>%
+  kable(align = "lr", caption = "Indicateurs du prix des voitures d'occasion", booktabs = TRUE)
+```
+
+**Position.** La moyenne (`r fr(moyenne_prix, 0)` INR) vaut environ `r fr(moyenne_prix / mediane_prix, 1)` fois la médiane (`r fr(mediane_prix, 0)` INR) : quelques prix très élevés tirent la moyenne vers le haut, alors que la médiane n'y est pas sensible. La moitié des voitures coûte moins de `r fr(mediane_prix, 0)` INR, et le quart le plus cher plus de `r fr(q3_prix, 0)` INR.
+
+**Dispersion.** L'écart-type (`r fr(ecart_type_prix, 0)` INR) dépasse la moyenne, ce qui indique une très forte dispersion. L'écart interquartile (`r fr(iqr_prix, 0)` INR) mesure la dispersion des 50 % de voitures centrales, sans être affecté par les valeurs extrêmes ; l'étendue (`r fr(etendue_prix, 0)` INR) est au contraire entièrement déterminée par les deux prix extrêmes.
+
+**Forme.** Le coefficient d'asymétrie $\gamma_1 = `r fr(asym_prix, 2)`$ est largement positif : la distribution est étalée vers la droite. Le coefficient d'aplatissement $\gamma_2 = `r fr(aplat_prix, 1)`$ est très supérieur à 0, valeur d'une loi normale : la distribution a un pic central marqué et des queues très lourdes, c'est-à-dire beaucoup de valeurs extrêmes.
+
+### Histogramme
+
+```{r histogramme-prix}
+# Nombre de classes de l'histogramme : règle de Sturges du cours
+K <- ceiling(1 + (10 / 3) * log10(nrow(data)))
+
+# Histogramme en densité avec estimation à noyau, moyenne et médiane
+data %>%
+  ggplot() +
+  aes(x = Price, y = after_stat(density)) +                             # hauteur = densité
+  geom_histogram(bins = K, boundary = 0, color = "black", fill = "#4477AA") +  # barres (première classe à partir de 0)
+  geom_density(alpha = 0.2, fill = "orange") +                          # densité estimée par noyau
+  geom_vline(xintercept = moyenne_prix, linetype = "dashed") +          # moyenne en pointillés
+  geom_vline(xintercept = mediane_prix, linetype = "solid") +           # médiane en trait plein
+  scale_x_continuous(labels = scales::label_number(big.mark = " ")) +   # prix sans notation scientifique
+  labs(title = "Distribution du prix des voitures d'occasion",
+       subtitle = "Trait plein : médiane ; pointillés : moyenne",
+       x = "Prix (INR)", y = "Densité")                                 # titres
+```
+
+Presque toutes les voitures sont regroupées à gauche, à des prix inférieurs à quelques millions de roupies, et la distribution s'étire sur une longue queue à droite jusqu'à `r fr(max(prix) / 1e6, 0)` millions. La moyenne (pointillés) est à droite de la médiane (trait plein), ce qui confirme l'asymétrie à droite. La distribution est unimodale (un seul pic). Comme quelques voitures très chères étirent l'axe, les barres sont peu lisibles : c'est ce qui motive la transformation logarithmique plus bas.
+
+### Boîte à moustaches
+
+```{r boxplot-prix}
+# Boîte à moustaches du prix, la moyenne étant ajoutée en rouge
+data %>%
+  ggplot() +
+  aes(x = "", y = Price) +                                              # une seule boîte
+  geom_boxplot(fill = "lightblue", color = "black") +                   # boîte à moustaches
+  stat_summary(fun = mean, geom = "point", color = "red", size = 3) +   # moyenne en rouge
+  scale_y_continuous(labels = scales::label_number(big.mark = " ")) +   # prix sans notation scientifique
+  labs(title = "Boîte à moustaches du prix", subtitle = "Point rouge : moyenne",
+       x = "", y = "Prix (INR)")                                        # titres
+```
+
+La boîte est écrasée vers le bas de l'échelle : la médiane (`r fr(mediane_prix, 0)` INR) est plus proche du premier quartile (`r fr(q1_prix, 0)` INR) que du troisième (`r fr(q3_prix, 0)` INR), ce qui traduit l'asymétrie. Le point rouge (la moyenne) est au-dessus de la médiane. Aucune valeur n'est atypique par le bas, alors que de nombreux points se détachent au-dessus de la moustache supérieure.
+
+### Valeurs atypiques
+
+```{r atypiques-prix}
+# Bornes de la règle de la boîte à moustaches : Q1 - 1,5 IQR et Q3 + 1,5 IQR
+borne_inf <- q1_prix - 1.5 * iqr_prix            # borne inférieure
+borne_sup <- q3_prix + 1.5 * iqr_prix            # borne supérieure
+
+# Voitures dont le prix dépasse la borne supérieure
+atypiques <- data %>% filter(Price > borne_sup)  # voitures atypiques
+n_atypiques <- nrow(atypiques)                   # leur nombre
+part_atypiques <- 100 * n_atypiques / nrow(data) # leur part dans l'échantillon (%)
+
+# Les dix prix les plus élevés
+atypiques %>%
+  arrange(desc(Price)) %>%                       # tri du plus cher au moins cher
+  slice(1:10) %>%                                # dix premières lignes
+  transmute(Marque = Make, Modèle = Model, Année = as.character(Year),
+            Kilométrage = fr(Kilometer, 0), Prix = fr(Price, 0)) %>%   # mise en forme
+  kable(align = "lllrr", caption = "Les dix voitures les plus chères", booktabs = TRUE)
+```
+
+```{r marques-atypiques}
+# Marques les plus présentes parmi les voitures atypiques
+atypiques %>%
+  count(Make, sort = TRUE) %>%                                         # effectif par marque
+  mutate(`Part des atypiques (%)` = fr(100 * n / sum(n), 1)) %>%       # part de chaque marque
+  slice(1:6) %>%                                                       # six premières marques
+  rename(Marque = Make, Effectif = n) %>%                              # noms de colonnes
+  kable(align = "lrr", caption = "Marques les plus fréquentes parmi les prix atypiques", booktabs = TRUE)
+```
+
+La règle de la boîte à moustaches classe comme atypique tout prix supérieur à $Q_3 + 1{,}5 \times IQR = `r fr(borne_sup, 0)`$ INR : cela concerne **`r n_atypiques` voitures** (`r fr(part_atypiques, 1)` % de l'échantillon). Les dix plus chers sont des Ferrari, Rolls-Royce, Range Rover et Mercedes de classe S, et parmi l'ensemble des voitures atypiques, `r fr(100 * sum(head(sort(table(atypiques$Make), decreasing = TRUE), 5)) / n_atypiques, 0)` % sont de l'une de ces cinq marques : Mercedes-Benz, BMW, Audi, Land Rover ou Porsche (tableau ci-dessus). Ces prix sont donc cohérents avec le segment de luxe : ce ne sont pas des erreurs de saisie, et nous les conservons. Ils expliquent en revanche la très forte asymétrie, la moyenne élevée et la grande variance.
+
+### Fonction de répartition empirique
+
+```{r ecdf-prix}
+# Fonction de répartition empirique : proportion de voitures de prix inférieur ou égal à x
+data %>%
+  ggplot() +
+  aes(x = Price) +                                                      # prix en abscisse
+  stat_ecdf(geom = "step") +                                            # courbe en escalier
+  scale_x_continuous(labels = scales::label_number(big.mark = " ")) +   # prix sans notation scientifique
+  labs(title = "Fonction de répartition empirique du prix",
+       x = "Prix (INR)", y = "Proportion de voitures de prix inférieur ou égal")  # titres
+```
+
+La courbe monte très vite puis s'aplatit : `r fr(100 * mean(prix <= 1e6), 0)` % des voitures coûtent au plus 1 million INR, `r fr(100 * mean(prix <= 2e6), 0)` % au plus 2 millions, et les `r sum(prix > 1e7)` voitures de plus de 10 millions n'ajoutent que `r fr(100 * mean(prix > 1e7), 1)` point à la fin de la courbe. L'ordonnée de la courbe en un prix $x$ est la proportion de voitures de prix inférieur ou égal à $x$ ; la courbe coupe l'ordonnée 0,5 au niveau de la médiane.
+
+### Classes de prix et quantiles
+
+Le cours conseille d'éviter les classes d'égale amplitude lorsque la répartition est dissymétrique, car presque toutes les voitures tomberaient dans la première classe. Nous prenons donc des classes dont l'amplitude augmente avec le prix.
+
+```{r classes-prix}
+# Bornes des classes (la borne supérieure est incluse dans la classe)
+bornes <- c(0, 250000, 500000, 1000000, 2000000, 4000000, 10000000, Inf)
+
+# Étiquettes des classes
+etiquettes <- c("0 à 250 000", "250 000 à 500 000", "500 000 à 1 million", "1 à 2 millions",
+                "2 à 4 millions", "4 à 10 millions", "plus de 10 millions")
+
+# Classe de chaque voiture, puis effectifs et fréquences
+classes_prix <- cut(prix, breaks = bornes, labels = etiquettes)         # découpage en classes
+effectifs_classes <- as.vector(table(classes_prix))                     # effectif de chaque classe
+frequences_classes <- 100 * effectifs_classes / length(prix)            # fréquence en pourcentage
+largeurs <- c(diff(bornes[-length(bornes)]), max(prix) - 1e7)           # largeur de chaque classe (la dernière s'arrête au prix maximal)
+densites <- effectifs_classes / (largeurs / 1e5)                        # densité : voitures par tranche de 100 000 INR
+classe_modale <- etiquettes[which.max(densites)]                        # classe modale = classe de plus forte densité
+
+# Tableau des classes
+tibble(
+  Classe = etiquettes,                                                  # intervalle de prix (INR)
+  Effectif = effectifs_classes,                                         # nombre de voitures
+  `Fréquence (%)` = fr(frequences_classes, 1),                          # part des voitures
+  `Fréquence cumulée (%)` = fr(cumsum(frequences_classes), 1),          # part cumulée
+  `Densité (voitures par 100 000 INR)` = fr(densites, 1)                # effectif divisé par la largeur de la classe
+) %>%
+  kable(align = "lrrrr", caption = "Répartition des prix en classes (INR)", booktabs = TRUE)
+```
+
+```{r quantiles-prix}
+# Quantiles empiriques d'ordres 10 %, 25 %, 50 %, 75 % et 90 %
+ordres <- c(0.10, 0.25, 0.50, 0.75, 0.90)                               # ordres des quantiles
+quantiles_prix <- unname(quantile(prix, probs = ordres, type = 1))                # valeurs correspondantes
+
+# Tableau des quantiles
+tibble(Ordre = paste0(100 * ordres, " %"), `Prix (INR)` = fr(quantiles_prix, 0)) %>%
+  kable(align = "lr", caption = "Quantiles empiriques du prix", booktabs = TRUE)
+```
+
+**Classes.** Les classes n'ayant pas la même largeur, leurs effectifs ne sont pas comparables : une classe large contient plus de voitures simplement parce qu'elle couvre plus de prix. La classe modale est donc celle de plus forte **densité** (effectif divisé par la largeur), et non celle de plus fort effectif : c'est la classe « `r classe_modale` », qui contient `r fr(frequences_classes[which.max(densites)], 1)` % des voitures sur une plage de seulement 250 000 INR. La classe « 500 000 à 1 million » est la plus nombreuse (`r fr(max(frequences_classes), 1)` %) mais elle est deux fois plus large. Au total, `r fr(cumsum(frequences_classes)[3], 1)` % des voitures coûtent moins d'un million INR.
+
+**Quantiles.** Les 10 % de voitures les moins chères coûtent moins de `r fr(quantiles_prix[1], 0)` INR, et les 10 % les plus chères plus de `r fr(quantiles_prix[5], 0)` INR, soit environ `r fr(quantiles_prix[5] / quantiles_prix[1], 0)` fois plus. Les 10 % les plus chers s'étalent de `r fr(quantiles_prix[5] / 1e6, 1)` à `r fr(max(prix) / 1e6, 0)` millions INR, alors que les 90 % restants tiennent entre `r fr(min(prix), 0)` INR et `r fr(quantiles_prix[5] / 1e6, 1)` millions INR.
+
+### Transformation logarithmique
+
+```{r log-prix}
+# Création du logarithme népérien du prix
+data <- data %>% mutate(Log_Price = log(Price))
+
+# Indicateurs du logarithme du prix
+lp <- data$Log_Price                                       # vecteur du log-prix
+moyenne_lp <- mean(lp)                                     # moyenne
+mediane_lp <- unname(quantile(lp, 0.5, type = 1))                # médiane
+mode_lp <- density(lp)$x[which.max(density(lp)$y)]          # valeur la plus fréquente (maximum de la densité)
+asym_lp <- asym(lp)                                        # asymétrie
+aplat_lp <- aplat(lp)                                      # aplatissement
+
+# Nombre de valeurs atypiques du log-prix (règle de la boîte à moustaches)
+q_lp <- unname(quantile(lp, c(0.25, 0.75), type = 1))        # quartiles
+n_atypiques_lp <- sum(lp < q_lp[1] - 1.5 * diff(q_lp) | lp > q_lp[2] + 1.5 * diff(q_lp))  # comptage des valeurs hors bornes
+```
+
+```{r histogramme-log}
+# Histogramme du log-prix en densité (nombre de classes : règle de Sturges)
+data %>%
+  ggplot() +
+  aes(x = Log_Price, y = after_stat(density)) +                         # hauteur = densité
+  geom_histogram(bins = K, color = "black", fill = "#4477AA") +         # barres de l'histogramme
+  geom_density(alpha = 0.2, fill = "orange") +                          # densité estimée par noyau
+  labs(title = "Distribution du logarithme du prix",
+       x = "Logarithme du prix", y = "Densité")                         # titres
+```
+
+```{r boxplot-log}
+# Boîte à moustaches du log-prix, la moyenne étant ajoutée en rouge
+data %>%
+  ggplot() +
+  aes(x = "", y = Log_Price) +                                          # une seule boîte
+  geom_boxplot(fill = "lightblue", color = "black") +                   # boîte à moustaches
+  stat_summary(fun = mean, geom = "point", color = "red", size = 3) +   # moyenne en rouge
+  labs(title = "Boîte à moustaches du logarithme du prix", x = "", y = "Logarithme du prix")
+```
+
+```{r comparaison-log}
+# Comparaison du prix et de son logarithme (le niveau et l'écart-type ne sont pas comparables,
+# seules l'asymétrie et l'aplatissement le sont)
+tibble(
+  Indicateur = c("Asymétrie (γ1)", "Aplatissement (γ2)", "Valeurs atypiques (règle 1,5 IQR)"),
+  Prix = c(fr(asym_prix, 3), fr(aplat_prix, 3), n_atypiques),            # prix initial
+  `Log-prix` = c(fr(asym_lp, 3), fr(aplat_lp, 3), n_atypiques_lp)       # prix transformé
+) %>%
+  kable(align = "lrr", caption = "Forme de la distribution avant et après transformation", booktabs = TRUE)
+```
+
+**Pourquoi le logarithme ?** Pour un prix, ce sont les écarts relatifs qui comptent : 100 000 INR de plus changent beaucoup un prix de 500 000 INR et presque rien un prix de 20 millions. Le logarithme transforme un écart relatif en écart constant. Nous le retenons aussi parce qu'il corrige les défauts de la distribution brute (tableau ci-dessus) : l'asymétrie passe de `r fr(asym_prix, 2)` à `r fr(asym_lp, 2)`, l'aplatissement de `r fr(aplat_prix, 1)` à `r fr(aplat_lp, 2)`, et le nombre de valeurs atypiques de `r n_atypiques` à `r n_atypiques_lp`.
+
+**Forme obtenue.** La moyenne (`r fr(moyenne_lp, 2)`) et la médiane (`r fr(mediane_lp, 2)`) sont proches ; la densité a un seul pic, vers `r fr(mode_lp, 1)` (soit environ `r fr(round(exp(mode_lp), -4), 0)` INR). L'asymétrie de `r fr(asym_lp, 2)` reste positive : la queue de droite est un peu plus longue que celle de gauche, et la boîte à moustaches montre quelques valeurs atypiques élevées (les voitures de luxe) et une seule très basse. La distribution est beaucoup plus proche d'une loi normale que celle du prix, sans être parfaitement symétrique. Nous utilisons `Log_Price` dans la suite.
+
+## Variable qualitative : le carburant (`Fuel_Type`)
+
+`Fuel_Type` indique le carburant de la voiture. C'est une variable qualitative nominale : ses modalités sont des catégories qu'on ne peut pas ordonner. Nous calculons les effectifs et les fréquences de chaque modalité, puis nous les représentons par un diagramme en barres.
+
+```{r tableau-carburant}
+# Effectifs et fréquences de chaque modalité, de la plus fréquente à la moins fréquente
+tableau_carburant <- data %>%
+  count(Fuel_Type, sort = TRUE) %>%                                    # effectif par modalité
+  mutate(Frequence = 100 * n / sum(n))                                 # fréquence en pourcentage
+
+# Affichage du tableau
+tableau_carburant %>%
+  transmute(Modalité = Fuel_Type, Effectif = n, `Fréquence (%)` = fr(Frequence, 1)) %>%
+  kable(align = "lrr", caption = "Répartition des voitures selon le carburant", booktabs = TRUE)
+```
+
+```{r barres-carburant}
+# Diagramme en barres des fréquences, modalités triées de la plus à la moins fréquente
+data %>%
+  ggplot() +
+  aes(x = fct_infreq(Fuel_Type)) +                                     # modalités triées par effectif
+  geom_bar(aes(y = after_stat(count / sum(count))), fill = "#4477AA", colour = "black") +  # barres en fréquences
+  geom_text(                                                           # pourcentages au-dessus des barres
+    aes(y = after_stat(count / sum(count)),
+        label = scales::percent(after_stat(count / sum(count)), accuracy = 0.1, decimal.mark = ",")),
+    stat = "count", vjust = -0.5, size = 3.2) +
+  scale_y_continuous(labels = scales::label_percent(), expand = expansion(mult = c(0, 0.1))) +  # axe en %
+  labs(title = "Répartition du carburant", x = "Carburant", y = "Fréquence")  # titres
+```
+
+Le diesel (`r fr(tableau_carburant$Frequence[tableau_carburant$Fuel_Type == "Diesel"], 1)` %) et l'essence (`r fr(tableau_carburant$Frequence[tableau_carburant$Fuel_Type == "Petrol"], 1)` %) représentent à eux deux `r fr(sum(tableau_carburant$Frequence[tableau_carburant$Fuel_Type %in% c("Diesel", "Petrol")]), 1)` % des voitures, à parts presque égales. Les autres carburants sont marginaux : le gaz naturel (CNG) concerne `r tableau_carburant$n[tableau_carburant$Fuel_Type == "CNG"]` voitures, et les quatre autres modalités (LPG, hybride, « CNG + CNG », « Petrol + CNG ») en comptent entre 1 et 4. L'intitulé « CNG + CNG » est celui du fichier d'origine ; nous le laissons tel quel car il ne concerne qu'une voiture.
+
+### Regroupement des modalités rares
+
+Plusieurs modalités concernent très peu de voitures. Estimer un effet à partir d'une à quatre voitures n'a pas de sens, et un test du $\chi^2$ avec des effectifs théoriques inférieurs à 5 n'est pas valide. Nous regroupons donc dans une modalité « Autre » toutes les modalités qui représentent moins de 5 % des voitures.
+
+```{r regroupement-carburant}
+# Regroupement des modalités de moins de 5 % dans « Autre », triées par fréquence
+data <- data %>%
+  mutate(Fuel_Type_gr = fct_infreq(fct_lump_prop(Fuel_Type, prop = 0.05, other_level = "Autre")))
+
+# Effectifs et fréquences après regroupement
+data %>%
+  count(Fuel_Type_gr, sort = TRUE) %>%                                 # effectif par modalité
+  transmute(Modalité = Fuel_Type_gr, Effectif = n,
+            `Fréquence (%)` = fr(100 * n / sum(n), 1)) %>%             # mise en forme
+  kable(align = "lrr", caption = "Répartition après regroupement", booktabs = TRUE)
+```
+
+La modalité « Autre » regroupe `r sum(data$Fuel_Type_gr == "Autre")` voitures (`r fr(100 * mean(data$Fuel_Type_gr == "Autre"), 1)` % du total) qui roulent au gaz ou en hybride. Elle est hétérogène et trop petite pour être étudiée pour elle-même ; elle nous sert seulement à ne pas perdre ces voitures dans les analyses. La variable `Fuel_Type_gr` est utilisée dans le test du $\chi^2$ et dans le modèle multiple.
+
+# Analyse bivariée
+
+## Deux variables quantitatives : le log-prix et la puissance
+
+Nous étudions le lien entre le logarithme du prix (`Log_Price`) et la puissance maximale du moteur (`Max_Power_bhp`). Nous prenons le logarithme du prix, car sa distribution est bien moins étalée que celle du prix (partie précédente).
+
+### Covariance et corrélation
+
+```{r covariance-correlation}
+# Les deux variables étudiées
+X <- data %>% select(Log_Price, Max_Power_bhp)
+
+# Matrice de covariance empirique du cours (division par n, alors que cov() divise par n - 1)
+n <- nrow(X)                                            # nombre de voitures
+cov_emp <- cov(X) * (n - 1) / n                         # correction pour diviser par n
+
+# Coefficients de corrélation de Pearson (linéaire) et de Spearman (monotone, sur les rangs)
+pearson <- cor(X$Log_Price, X$Max_Power_bhp)                              # corrélation linéaire
+spearman <- cor(X$Log_Price, X$Max_Power_bhp, method = "spearman")        # corrélation des rangs
+
+# Affichage de la matrice de covariance
+kable(cov_emp, digits = 2, caption = "Matrice de covariance empirique", booktabs = TRUE)
+
+# Affichage des deux coefficients de corrélation
+tibble(Coefficient = c("Pearson", "Spearman"), Valeur = fr(c(pearson, spearman), 3)) %>%
+  kable(align = "lr", caption = "Corrélation entre Log_Price et Max_Power_bhp", booktabs = TRUE)
+```
+
+La covariance entre `Log_Price` et `Max_Power_bhp` vaut `r fr(cov_emp[1, 2], 2)`, valeur positive : quand la puissance augmente, le log-prix tend à augmenter aussi. Sa valeur dépend des unités et ne se compare à rien ; c'est pourquoi on la divise par les écarts-types pour obtenir la corrélation. Le coefficient de Pearson ($r = `r fr(pearson, 3)`$) indique une corrélation positive forte. Le coefficient de Spearman, calculé sur les rangs, vaut `r fr(spearman, 3)` : il est un peu plus grand : cela est compatible avec une relation monotone (une voiture plus puissante tend à être plus chère) qui n'est pas parfaitement une droite, ce que le nuage de points va permettre de vérifier. Un coefficient de corrélation, même élevé, ne prouve pas que la relation est linéaire ; c'est le nuage de points et les résidus qui permettent d'en juger.
+
+### Nuage de points
+
+```{r nuage-prix-puissance}
+# Nuage de points avec la droite des moindres carrés (rouge) et une courbe lissée (bleu)
+data %>%
+  ggplot() +
+  aes(x = Max_Power_bhp, y = Log_Price) +                                 # puissance en abscisse, log-prix en ordonnée
+  geom_point(alpha = 0.4) +                                               # un point par voiture
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, colour = "red") +        # droite de régression
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE, colour = "blue") +    # courbe lissée (LOESS)
+  labs(title = "Log-prix en fonction de la puissance",
+       subtitle = "Rouge : droite de régression ; bleu : courbe lissée",
+       x = "Puissance maximale (bhp)", y = "Logarithme du prix")          # titres
+```
+
+Le nuage est orienté de la gauche en bas vers la droite en haut : plus la puissance est grande, plus le log-prix est élevé. Pour les puissances inférieures à environ 250 bhp, c'est-à-dire pour l'essentiel des voitures, les points suivent bien la droite. Au-delà de 300 bhp, la courbe lissée (bleue) s'aplatit et les points passent nettement sous la droite rouge : les très grosses puissances ne font pas monter le prix aussi vite que la droite le prédit. Pour une même puissance, les prix varient beaucoup (les points s'alignent en colonnes verticales) : d'autres facteurs interviennent, que le modèle multiple prendra en compte.
+
+### Régression linéaire simple
+
+Nous ajustons le modèle $\log(\text{Prix}_i) = a \times \text{Puissance}_i + b + \varepsilon_i$ par la méthode des moindres carrés.
+
+```{r regression-simple}
+# Ajustement du modèle de régression linéaire simple
+modele_simple <- lm(Log_Price ~ Max_Power_bhp, data = data)
+
+# Résumé du modèle (coefficients, écarts-types, statistiques t, p-values, R²)
+resume_simple <- summary(modele_simple)
+
+# Tableau des coefficients mis en forme
+tibble(
+  Coefficient = c("Constante b", "Pente a (puissance)"),            # nom du coefficient
+  Estimation = fr(coef(resume_simple)[, 1], 5),                     # valeur estimée
+  `Écart-type` = fr(coef(resume_simple)[, 2], 5),                   # précision de l'estimation
+  `Statistique t` = fr(coef(resume_simple)[, 3], 1),                # estimation / écart-type
+  `p-value` = fr_p(coef(resume_simple)[, 4])                        # test de nullité du coefficient
+) %>%
+  kable(align = "lrrrr", caption = "Régression de Log_Price sur Max_Power_bhp", booktabs = TRUE)
+
+# Grandeurs utilisées dans le commentaire
+pente_simple <- coef(modele_simple)[2]                              # pente
+const_simple <- coef(modele_simple)[1]                              # constante
+r2_simple <- resume_simple$r.squared                                # coefficient de détermination
+sigma_simple <- resume_simple$sigma                                 # écart-type résiduel
+```
+
+**Pente.** Une puissance supérieure de 1 bhp multiplie le prix par $e^{`r fr(pente_simple, 5)`} = `r fr(exp(pente_simple), 4)`$, soit une hausse d'environ `r fr(100 * (exp(pente_simple) - 1), 2)` % ; pour 10 bhp de plus, le prix est multiplié par `r fr(exp(10 * pente_simple), 2)`, soit une hausse d'environ `r fr(100 * (exp(10 * pente_simple) - 1), 0)` %. Le test de nullité de la pente donne une statistique $t$ de `r fr(coef(resume_simple)[2, 3], 0)` et une p-value inférieure à 0,0001 : la pente est significativement différente de 0.
+
+**Constante.** La valeur `r fr(const_simple, 2)` est le log-prix prédit pour une puissance nulle : elle n'a pas de sens physique, la plus petite puissance observée étant de `r min(data$Max_Power_bhp)` bhp ; elle sert uniquement à positionner la droite.
+
+**Qualité.** Le coefficient de détermination est $R^2 = `r fr(r2_simple, 3)`$ : la puissance explique `r fr(100 * r2_simple, 0)` % de la variance du log-prix. C'est le carré de la corrélation de Pearson (`r fr(pearson, 3)`$^2$), comme dans le cours. L'écart-type résiduel est de `r fr(sigma_simple, 2)` : un prix réel s'écarte typiquement d'un facteur $e^{`r fr(sigma_simple, 2)`} = `r fr(exp(sigma_simple), 1)`$ du prix prédit, ce qui est une précision modeste.
+
+### Prédiction
+
+Le modèle permet de prédire le prix d'une voiture dont la puissance n'est pas dans le tableau. Nous restons dans l'intervalle des puissances observées. Le modèle prédit un logarithme : le prix en roupies s'obtient par l'exponentielle.
+
+```{r prediction-simple}
+# Puissances pour lesquelles on prédit le prix
+nouvelles <- tibble(Max_Power_bhp = c(75, 100, 150, 200))
+
+# Log-prix prédit puis prix prédit (exponentielle)
+log_prix_predit <- predict(modele_simple, newdata = nouvelles)       # prédiction du log-prix
+
+# Tableau des prédictions
+tibble(`Puissance (bhp)` = nouvelles$Max_Power_bhp,
+       `Prix prédit (INR)` = fr(exp(log_prix_predit), 0)) %>%
+  kable(align = "rr", caption = "Prix prédits par le modèle simple", booktabs = TRUE)
+```
+
+Une voiture de 100 bhp est prédite à `r fr(exp(log_prix_predit[2]), 0)` INR, et une voiture de 200 bhp à `r fr(exp(log_prix_predit[4]), 0)` INR, soit `r fr(exp(log_prix_predit[4]) / exp(log_prix_predit[2]), 1)` fois plus. Ces valeurs sont des prix typiques, pas des prix exacts : l'écart-type résiduel indique une erreur courante d'un facteur `r fr(exp(sigma_simple), 1)`. Nous n'extrapolons pas au-delà des puissances observées.
+
+### Analyse des résidus
+
+Un modèle linéaire suppose la linéarité du lien, l'indépendance, la normalité et l'homoscédasticité (variance constante) des résidus. Nous vérifions ces hypothèses avec les graphiques diagnostiques du cours. Comme nous les reproduirons pour le modèle multiple, nous écrivons une fonction qui construit les cinq graphiques.
+
+```{r fonction-diagnostics}
+# Fonction qui renvoie les cinq graphiques diagnostiques d'un modèle linéaire
+graphiques_diagnostics <- function(modele, donnees) {
+  # Quantités utiles à chaque voiture
+  df <- tibble(
+    ajustees = fitted(modele),                               # valeurs ajustées
+    residus = resid(modele),                                 # résidus
+    standardises = rstandard(modele),                        # résidus standardisés
+    levier = hatvalues(modele),                              # effet levier
+    cook = cooks.distance(modele),                           # distance de Cook
+    indice = seq_along(resid(modele)),                       # numéro de l'observation
+    etiquette = ifelse(rank(-cooks.distance(modele)) <= 3,   # nom des trois voitures les plus influentes
+                       paste(donnees$Make, donnees$Model), "")
+  )
+
+  # Graphique 1 : résidus en fonction des valeurs ajustées (linéarité)
+  g1 <- ggplot(df) + aes(x = ajustees, y = residus) +
+    geom_point(alpha = 0.4) +                                              # un point par voiture
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "red") +      # référence : résidu nul
+    geom_smooth(method = "loess", formula = y ~ x, se = FALSE) +          # courbe lissée (LOESS)
+    labs(title = "Résidus en fonction des valeurs ajustées", x = "Valeurs ajustées", y = "Résidus")
+
+  # Graphique 2 : QQ-plot des résidus standardisés (normalité)
+  g2 <- ggplot(df) + aes(sample = standardises) +
+    stat_qq(alpha = 0.4) +                                                 # quantiles empiriques contre gaussiens
+    stat_qq_line(colour = "red") +                                         # droite de Henry
+    labs(title = "QQ-plot des résidus standardisés", x = "Quantiles de la loi normale", y = "Quantiles des résidus")
+
+  # Graphique 3 : scale-location (homoscédasticité)
+  g3 <- ggplot(df) + aes(x = ajustees, y = sqrt(abs(standardises))) +
+    geom_point(alpha = 0.4) +                                              # un point par voiture
+    geom_smooth(method = "loess", formula = y ~ x, se = FALSE) +          # courbe lissée (LOESS)
+    labs(title = "Scale-location", x = "Valeurs ajustées", y = "Racine de |résidu standardisé|")
+
+  # Graphique 4 : distance de Cook de chaque observation (influence)
+  g4 <- ggplot(df) + aes(x = indice, y = cook) +
+    geom_point(alpha = 0.5) +                                              # un point par voiture
+    geom_text_repel(aes(label = etiquette), size = 3) +                    # nom des trois plus influentes
+    labs(title = "Distance de Cook", x = "Numéro de l'observation", y = "Distance de Cook")
+
+  # Graphique 5 : résidus standardisés en fonction du levier, taille = distance de Cook
+  g5 <- ggplot(df) + aes(x = levier, y = standardises) +
+    geom_point(aes(size = cook), alpha = 0.4) +                            # taille proportionnelle à Cook
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "red") +      # référence : résidu nul
+    labs(title = "Résidus standardisés et effet levier", x = "Levier",
+         y = "Résidu standardisé", size = "Distance de Cook")
+
+  # La fonction renvoie la liste des cinq graphiques
+  list(g1, g2, g3, g4, g5)
+}
+
+# Graphiques diagnostiques du modèle simple
+diag_simple <- graphiques_diagnostics(modele_simple, data)
+```
+
+```{r diag-simple-1}
+# Graphique 1 : résidus en fonction des valeurs ajustées
+diag_simple[[1]]
+```
+
+**Linéarité.** Les résidus devraient être répartis au hasard autour de 0, sans forme. Pour les valeurs ajustées inférieures à 16, la courbe lissée reste proche de 0 mais dessine une légère bosse. Au-delà de 16, elle plonge : les voitures les plus puissantes ont des résidus très négatifs, c'est-à-dire que leur prix réel est inférieur au prix prédit. L'hypothèse de linéarité n'est pas satisfaite pour ces voitures, ce qui confirme ce que montrait le nuage de points.
+
+```{r diag-simple-2}
+# Graphique 2 : QQ-plot des résidus standardisés
+diag_simple[[2]]
+```
+
+**Normalité.** Si les résidus suivaient une loi normale, les points seraient sur la droite. Ils le sont au centre, mais s'en écartent aux deux extrémités, surtout à gauche où certains résidus standardisés atteignent `r fr(min(rstandard(modele_simple)), 1)` : les queues sont plus lourdes que celles d'une loi normale. L'hypothèse de normalité n'est donc pas satisfaite ; la forte significativité de la pente ($t = `r fr(coef(resume_simple)[2, 3], 0)`$) n'est pas remise en cause, mais les p-values doivent être lues avec prudence.
+
+```{r diag-simple-3}
+# Graphique 3 : scale-location
+diag_simple[[3]]
+```
+
+**Variance constante.** Si la variance des résidus était constante, la courbe serait horizontale. Elle est à peu près plate jusqu'à une valeur ajustée de 15, puis monte nettement : la dispersion des résidus augmente avec le prix prédit. L'hypothèse d'homoscédasticité n'est pas satisfaite : le modèle est moins précis pour les voitures chères.
+
+```{r diag-simple-4}
+# Graphique 4 : distance de Cook
+diag_simple[[4]]
+```
+
+**Points influents.** La distance de Cook mesure de combien changerait le modèle si l'on retirait une observation. Les trois plus élevées sont la Ferrari 488 GTB (`r fr(max(cooks.distance(modele_simple)), 2)`), la Porsche Cayenne Turbo et une Rolls-Royce Ghost. Aucune ne dépasse 1, seuil usuel d'alerte, mais elles sont beaucoup plus grandes que les autres (la valeur médiane est de `r fr(median(cooks.distance(modele_simple)), 5)`) : ces quelques voitures de luxe pèsent sur la droite bien plus que n'importe quelle voiture courante.
+
+```{r diag-simple-5}
+# Graphique 5 : résidus standardisés et effet levier
+diag_simple[[5]]
+```
+
+**Levier.** L'effet levier mesure l'éloignement d'une voiture par rapport aux autres sur la puissance : en moyenne il vaut $2/n = `r fr(2 / nrow(data), 4)`$, et le maximum est de `r fr(max(hatvalues(modele_simple)), 3)`. Les voitures de levier élevé sont les plus puissantes, et leurs résidus standardisés sont fortement négatifs (jusqu'à `r fr(min(rstandard(modele_simple)), 1)`) : ce sont les mêmes voitures de luxe qui sont mal ajustées, et elles ont le plus d'influence sur l'ajustement (grands cercles).
+
+### Conclusion sur la régression simple
+
+La puissance est fortement liée au log-prix ($r = `r fr(pearson, 3)`$, $R^2 = `r fr(r2_simple, 2)`$) et la pente est très significative. Mais l'analyse des résidus montre que le modèle simple n'est pas pleinement valide : il n'est pas linéaire pour les voitures les plus puissantes, la variance des résidus croît avec le prix et les queues des résidus sont plus lourdes que celles d'une loi normale. De plus, quelques voitures de luxe influencent beaucoup la droite. Le modèle simple décrit donc correctement les voitures courantes, mais pas les voitures de luxe. Comme une même puissance correspond à des prix très variés, nous ajoutons d'autres explications dans le modèle multiple.
+
+## Deux variables qualitatives : la boîte de vitesses et les roues motrices
+
+Nous étudions le lien entre `Transmission` (manuelle ou automatique) et `Drivetrain` (roues motrices avant, arrière ou les quatre). Une voiture à quatre roues motrices ou à propulsion est-elle plus souvent automatique ?
+
+### Tableau de contingence
+
+```{r contingence}
+# Tableau de contingence : effectifs de chaque couple de modalités
+tab <- table(Transmission = data$Transmission, Drivetrain = data$Drivetrain)
+
+# Affichage avec les totaux (marges) en dernière ligne et dernière colonne
+kable(addmargins(tab), caption = "Tableau de contingence (effectifs)", booktabs = TRUE)
+```
+
+### Distributions conditionnelles
+
+```{r profils}
+# Profils-lignes : répartition des roues motrices à l'intérieur de chaque type de boîte (en %)
+profils_lignes <- 100 * prop.table(tab, margin = 1)
+
+# Profils-colonnes : répartition des boîtes à l'intérieur de chaque type de roues motrices (en %)
+profils_colonnes <- 100 * prop.table(tab, margin = 2)
+
+# Affichage des deux tableaux
+kable(profils_lignes, digits = 1, caption = "Profils-lignes (%) : roues motrices selon la boîte", booktabs = TRUE)
+kable(profils_colonnes, digits = 1, caption = "Profils-colonnes (%) : boîte selon les roues motrices", booktabs = TRUE)  # profils-colonnes
+```
+
+Sous l'indépendance, les deux lignes du tableau des profils-lignes seraient identiques. Elles sont très différentes : `r fr(profils_lignes["Manual", "FWD"], 1)` % des voitures manuelles ont la traction avant, contre `r fr(profils_lignes["Automatic", "FWD"], 1)` % des automatiques ; à l'inverse, `r fr(profils_lignes["Automatic", "RWD"] + profils_lignes["Automatic", "AWD"], 1)` % des automatiques ont la propulsion ou les quatre roues motrices, contre seulement `r fr(profils_lignes["Manual", "RWD"] + profils_lignes["Manual", "AWD"], 1)` % des manuelles. Lus par colonnes, `r fr(profils_colonnes["Automatic", "AWD"], 1)` % des voitures à quatre roues motrices sont automatiques, et `r fr(profils_colonnes["Automatic", "RWD"], 1)` % de celles à propulsion, contre `r fr(profils_colonnes["Automatic", "FWD"], 1)` % de celles à traction avant (la part d'automatiques dans l'ensemble est de `r fr(100 * mean(data$Transmission == "Automatic"), 1)` %).
+
+### Mosaic plot
+
+```{r fonction-mosaique}
+# Fonction qui trace le mosaic plot d'un tableau de contingence à deux dimensions
+mosaique <- function(tab) {
+  larg <- rowSums(tab) / sum(tab)               # largeur de chaque colonne : poids de la modalité de la 1re variable
+  x_max <- cumsum(larg)                         # bord droit de chaque colonne
+  x_min <- x_max - larg                         # bord gauche de chaque colonne
+  prof <- prop.table(tab, margin = 1)           # répartition de la 2e variable dans chaque colonne
+  y_max <- t(apply(prof, 1, cumsum))            # bord haut de chaque rectangle
+  y_min <- y_max - prof                         # bord bas de chaque rectangle
+
+  # Un rectangle par couple de modalités
+  rectangles <- tibble(
+    Var1 = rep(rownames(tab), times = ncol(tab)),   # modalité de la 1re variable
+    Var2 = rep(colnames(tab), each = nrow(tab)),    # modalité de la 2e variable
+    xmin = rep(x_min, times = ncol(tab)),           # bord gauche
+    xmax = rep(x_max, times = ncol(tab)),           # bord droit
+    ymin = as.vector(y_min),                        # bord bas
+    ymax = as.vector(y_max),                        # bord haut
+    part = as.vector(prof)                          # proportion dans la colonne
+  )
+
+  # Graphique : rectangles colorés selon la 2e variable, avec le pourcentage au centre
+  ggplot(rectangles) +
+    geom_rect(aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = Var2), colour = "white") +
+    geom_text(aes(x = (xmin + xmax) / 2, y = (ymin + ymax) / 2,
+                  label = ifelse(part < 0.04, "", scales::percent(part, accuracy = 1))), colour = "white") +  # pas d'étiquette sur les rectangles trop fins
+    scale_x_continuous(breaks = (x_min + x_max) / 2, labels = rownames(tab)) +   # modalités de la 1re variable
+    scale_y_continuous(labels = scales::label_percent()) +                       # axe en pourcentages
+    labs(x = names(dimnames(tab))[1], y = "Part dans la colonne", fill = names(dimnames(tab))[2])
+}
+```
+
+```{r mosaic-transmission-drivetrain}
+# Mosaic plot : largeur des colonnes = part de chaque type de boîte, hauteurs = répartition des roues motrices
+mosaique(tab) + labs(title = "Roues motrices selon le type de boîte")
+```
+
+La largeur de chaque colonne est proportionnelle au nombre de voitures du type de boîte, et la hauteur des rectangles à la répartition des roues motrices dans cette colonne. Si les variables étaient indépendantes, les rectangles de même couleur auraient la même hauteur dans les deux colonnes. Ici, la traction avant (en vert) domine nettement chez les manuelles et les roues arrière et les quatre roues motrices sont bien plus présentes chez les automatiques : le graphique montre un lien.
+
+### Test d'indépendance du $\chi^2$
+
+Nous testons $H_0$ : « la boîte de vitesses et les roues motrices sont indépendantes » contre $H_1$ : « elles ne sont pas indépendantes », au seuil de 5 %.
+
+```{r test-chi2}
+# Test du khi-deux d'indépendance
+test_chi2 <- chisq.test(tab)
+
+# Statistique de Pearson, degrés de liberté (p - 1)(q - 1), p-value et plus petit effectif théorique
+stat_chi2 <- unname(test_chi2$statistic)         # statistique Tn du cours
+ddl_chi2 <- unname(test_chi2$parameter)          # degrés de liberté
+min_theorique <- min(test_chi2$expected)         # plus petit effectif théorique
+
+# Effectifs théoriques sous l'indépendance
+kable(test_chi2$expected, digits = 1, caption = "Effectifs théoriques sous l'hypothèse d'indépendance", booktabs = TRUE)
+```
+
+Tous les effectifs théoriques sont supérieurs à 5 (le plus petit vaut `r fr(min_theorique, 1)`), condition de validité du test. La statistique de Pearson vaut $T_n = `r fr(stat_chi2, 1)`$, avec $(p-1)(q-1) = `r ddl_chi2`$ degrés de liberté ; sous $H_0$, $T_n$ est de l'ordre de $(p-1)(q-1)$, et nous trouvons `r fr(stat_chi2 / ddl_chi2, 0)` fois cette valeur. La p-value est `r fr_p(test_chi2$p.value)` : nous **rejetons** $H_0$. La boîte de vitesses et les roues motrices ne sont pas indépendantes : les voitures à propulsion ou à quatre roues motrices sont presque toujours automatiques, et les manuelles presque toutes à traction avant. Ce test établit un lien statistique, pas une cause.
+
+## Une variable qualitative et une variable quantitative : la boîte de vitesses et la puissance
+
+Nous étudions si la puissance maximale (`Max_Power_bhp`) est distribuée de la même façon dans les voitures manuelles et dans les voitures automatiques.
+
+### Étude numérique et graphique
+
+```{r stats-par-boite}
+# Indicateurs de la puissance pour chaque type de boîte
+data %>%
+  group_by(Transmission) %>%                                       # un groupe par type de boîte
+  summarise(
+    Effectif = n(),                                                # nombre de voitures
+    Minimum = min(Max_Power_bhp),                                  # minimum
+    Q1 = quantile(Max_Power_bhp, 0.25, type = 1),                  # premier quartile
+    Médiane = quantile(Max_Power_bhp, 0.5, type = 1),              # médiane
+    Moyenne = mean(Max_Power_bhp),                                 # moyenne
+    Q3 = quantile(Max_Power_bhp, 0.75, type = 1),                  # troisième quartile
+    Maximum = max(Max_Power_bhp),                                  # maximum
+    `Écart-type` = sigma_n(Max_Power_bhp)                          # écart-type du cours
+  ) %>%
+  kable(digits = 1, caption = "Puissance (bhp) selon le type de boîte", booktabs = TRUE)
+```
+
+```{r boxplot-puissance-boite}
+# Boîtes à moustaches de la puissance, une par type de boîte
+data %>%
+  ggplot() +
+  aes(x = Transmission, y = Max_Power_bhp, fill = Transmission) +        # une boîte par modalité
+  geom_boxplot(show.legend = FALSE) +                                    # boîtes à moustaches
+  stat_summary(fun = mean, geom = "point", color = "red", size = 3, show.legend = FALSE) +  # moyenne en rouge
+  labs(title = "Puissance selon le type de boîte", subtitle = "Point rouge : moyenne",
+       x = "Type de boîte", y = "Puissance maximale (bhp)")              # titres
+```
+
+Les voitures automatiques sont nettement plus puissantes : puissance médiane de `r fr(median(data$Max_Power_bhp[data$Transmission == "Automatic"]), 0)` bhp contre `r fr(median(data$Max_Power_bhp[data$Transmission == "Manual"]), 0)` bhp pour les manuelles, et moyenne de `r fr(mean(data$Max_Power_bhp[data$Transmission == "Automatic"]), 0)` bhp contre `r fr(mean(data$Max_Power_bhp[data$Transmission == "Manual"]), 0)` bhp. Les boîtes se chevauchent à peine : le troisième quartile des manuelles est inférieur au premier quartile des automatiques. Les automatiques sont aussi beaucoup plus dispersées (écart-type `r fr(sigma_n(data$Max_Power_bhp[data$Transmission == "Automatic"]), 0)` bhp contre `r fr(sigma_n(data$Max_Power_bhp[data$Transmission == "Manual"]), 0)` bhp), avec de nombreuses valeurs atypiques élevées jusqu'à `r max(data$Max_Power_bhp)` bhp.
+
+### Rapport de corrélation et test de Fisher
+
+Nous décomposons la variance de la puissance en une part due aux différences entre les deux groupes (variance inter-classes) et une part due aux différences à l'intérieur des groupes (variance intra-classes), puis nous calculons le rapport de corrélation $\eta^2 = V_{inter} / V_{totale}$, comme dans le cours.
+
+```{r eta2}
+# Variable quantitative y et variable qualitative g
+y <- data$Max_Power_bhp                          # puissance
+g <- data$Transmission                           # type de boîte
+n_y <- length(y)                                 # nombre de voitures
+p_g <- nlevels(g)                                # nombre de groupes
+
+# Variance totale, inter-classes et intra-classes (divisions par n, comme dans le cours)
+v_totale <- mean((y - mean(y))^2)                                           # variance totale
+eff_g <- as.vector(table(g))                                                # effectif de chaque groupe
+moy_g <- as.vector(tapply(y, g, mean))                                      # moyenne de chaque groupe
+v_inter <- sum(eff_g * (moy_g - mean(y))^2) / n_y                           # variance entre les groupes
+v_intra <- sum(tapply(y, g, function(z) sum((z - mean(z))^2))) / n_y        # variance dans les groupes
+
+# Rapport de corrélation et statistique de Fisher-Snedecor, avec sa p-value
+eta2 <- v_inter / v_totale                                                  # part de variance expliquée par la boîte
+F_stat <- (v_inter / (p_g - 1)) / (v_intra / (n_y - p_g))                   # statistique de Fisher
+p_F <- pf(F_stat, p_g - 1, n_y - p_g, lower.tail = FALSE)                   # p-value du test
+
+# Tableau de la décomposition de la variance
+tibble(Grandeur = c("Variance totale", "Variance inter-classes", "Variance intra-classes",
+                    "Rapport de corrélation η²", "Statistique de Fisher F"),
+       Valeur = c(fr(v_totale, 1), fr(v_inter, 1), fr(v_intra, 1), fr(eta2, 3), fr(F_stat, 1))) %>%
+  kable(align = "lr", caption = "Décomposition de la variance de la puissance selon la boîte", booktabs = TRUE)
+```
+
+Le rapport de corrélation est $\eta^2 = `r fr(eta2, 3)`$ : la boîte de vitesses explique `r fr(100 * eta2, 1)` % de la variance de la puissance ; le reste est dû aux différences à l'intérieur de chaque type de boîte. Pour savoir si les moyennes des deux groupes diffèrent significativement, nous utilisons le test de Fisher-Snedecor : $F = \frac{V_{inter}/(p-1)}{V_{intra}/(n-p)} = `r fr(F_stat, 0)`$ avec $p - 1 = `r p_g - 1`$ et $n - p = `r n_y - p_g`$ degrés de liberté, soit une p-value `r fr_p(p_F)`. Nous rejetons l'hypothèse « les puissances moyennes sont égales dans les deux groupes ».
+
+Ce test suppose des variances égales dans les groupes et des données normales, ce qui n'est pas le cas ici (écarts-types très différents, groupe des automatiques asymétrique). Nous le complétons par le test de Wilcoxon, qui compare les rangs et ne fait pas ces hypothèses.
+
+```{r wilcoxon}
+# Test de Wilcoxon-Mann-Whitney : la puissance est-elle plus grande dans un groupe ?
+test_wilcoxon <- wilcox.test(Max_Power_bhp ~ Transmission, data = data)
+```
+
+Il donne une p-value `r fr_p(test_wilcoxon$p.value)` : la conclusion est la même. Les voitures automatiques sont significativement plus puissantes que les manuelles. Les deux caractéristiques sont liées, mais nous ne pouvons pas dire laquelle agit sur l'autre.
+
+# Modèle linéaire multiple
+
+## Choix des variables
+
+Nous expliquons le log-prix par plusieurs variables à la fois. Nous remplaçons l'année par l'**âge** de la voiture (`Age` = année de référence − année de fabrication), car le coefficient d'un âge se lit directement (« par année de vieillissement »), alors que celui d'une année est difficile à interpréter.
+
+```{r variables-multiple}
+# Création de l'âge de la voiture (en années)
+data <- data %>% mutate(Age = annee_ref - Year)
+
+# Corrélations entre le log-prix et les candidates explicatives quantitatives
+candidates <- c("Age", "Kilometer", "Max_Power_bhp", "Engine", "Max_Torque_Nm", "Fuel_Tank_Capacity")
+cor_candidates <- sapply(candidates, function(v) cor(data$Log_Price, data[[v]]))   # corrélation avec Log_Price
+
+# Corrélation de chaque candidate avec la puissance, pour repérer les doublons d'information
+cor_puissance <- sapply(candidates, function(v) cor(data$Max_Power_bhp, data[[v]]))
+
+# Tableau des corrélations
+tibble(Variable = candidates, `Corrélation avec Log_Price` = fr(cor_candidates, 2),
+       `Corrélation avec Max_Power_bhp` = fr(cor_puissance, 2)) %>%
+  kable(align = "lrr", caption = "Corrélations des variables candidates", booktabs = TRUE)
+```
+
+**Variables quantitatives.** La puissance, la cylindrée, le couple et la capacité du réservoir sont tous très corrélés au log-prix, mais ils sont aussi très corrélés entre eux (la puissance a une corrélation de `r fr(cor_puissance["Engine"], 2)` avec la cylindrée, `r fr(cor_puissance["Max_Torque_Nm"], 2)` avec le couple et `r fr(cor_puissance["Fuel_Tank_Capacity"], 2)` avec le réservoir) : ils mesurent tous la même chose, la taille et la puissance de la voiture. Introduire plusieurs de ces variables rendrait les coefficients instables (c'est le problème de la multicolinéarité, mesuré plus bas par le VIF). Nous gardons la puissance, la plus corrélée au log-prix (`r fr(cor_candidates["Max_Power_bhp"], 2)`), ce qui permet de comparer avec le modèle simple. L'âge et le kilométrage apportent une information différente : leur corrélation avec la puissance est faible (`r fr(cor_puissance["Age"], 2)` et `r fr(cor_puissance["Kilometer"], 2)`).
+
+**Variables qualitatives.** Nous mesurons la liaison de chaque variable qualitative avec le log-prix par le rapport de corrélation $\eta^2$ du cours.
+
+```{r eta2-qualitatives}
+# Rapport de corrélation du log-prix selon chaque variable qualitative (Vinter / Vtotale)
+eta2_fn <- function(y, g) {
+  moy_g <- tapply(y, g, mean)                                 # moyenne de chaque groupe
+  eff_g <- table(g)                                           # effectif de chaque groupe
+  sum(eff_g * (moy_g - mean(y))^2) / sum((y - mean(y))^2)     # variance inter / variance totale
+}
+
+# Calcul pour les cinq variables qualitatives candidates
+quali <- c("Transmission", "Fuel_Type_gr", "Drivetrain", "Owner", "Seller_Type")
+tibble(Variable = quali, `η² avec Log_Price` = fr(sapply(quali, function(v) eta2_fn(data$Log_Price, data[[v]])), 3)) %>%  # η² de chaque variable
+  kable(align = "lr", caption = "Liaison de chaque variable qualitative avec le log-prix", booktabs = TRUE)
+```
+
+La boîte de vitesses et le carburant sont les variables qualitatives les plus liées au prix, avec les roues motrices. Nous écartons les roues motrices, car elles sont fortement liées à la boîte de vitesses (test du $\chi^2$ précédent) et n'apporteraient donc que peu d'information supplémentaire, au prix d'une instabilité des coefficients. Le nombre de propriétaires et le type de vendeur sont presque sans lien avec le prix, et ne sont pas retenus. Le modèle est donc : $$\log(\text{Prix}) = \beta_0 + \beta_1\,\text{Age} + \beta_2\,\text{Kilometer} + \beta_3\,\text{Max\_Power\_bhp} + \beta_4\,\text{Transmission} + \beta_5\,\text{Fuel\_Type\_gr} + \varepsilon.$$ Les modalités de référence sont « Manual » pour la boîte et « Diesel » pour le carburant.
+
+## Estimation
+
+```{r regression-multiple}
+# Modèle multiple : trois variables quantitatives et deux qualitatives
+modele_multiple <- lm(Log_Price ~ Age + Kilometer + Max_Power_bhp + Transmission + Fuel_Type_gr, data = data)
+resume_multiple <- summary(modele_multiple)                          # résumé du modèle
+
+# Tableau des coefficients
+coefs <- coef(resume_multiple)                                       # matrice des coefficients
+tibble(
+  Coefficient = rownames(coefs),                                     # nom du coefficient
+  Estimation = formatC(coefs[, 1], format = "g", digits = 4, decimal.mark = ","),   # valeur estimée
+  `Statistique t` = fr(coefs[, 3], 1),                               # estimation / écart-type
+  `p-value` = fr_p(coefs[, 4])                                       # test de nullité
+) %>%
+  kable(align = "lrrr", caption = "Modèle multiple pour Log_Price", booktabs = TRUE)
+
+# Grandeurs utilisées dans le commentaire
+r2_multiple <- resume_multiple$r.squared                             # R²
+r2aj_multiple <- resume_multiple$adj.r.squared                       # R² ajusté
+sigma_multiple <- resume_multiple$sigma                              # écart-type résiduel
+b <- coef(modele_multiple)                                           # coefficients
+```
+
+```{r vif}
+# Facteur d'inflation de la variance de chaque variable quantitative : VIF_j = 1 / (1 - R²_j),
+# où R²_j est le R² de la régression de la variable j sur les autres variables explicatives
+vif <- sapply(c("Age", "Kilometer", "Max_Power_bhp"), function(v) {
+  autres <- setdiff(c("Age", "Kilometer", "Max_Power_bhp", "Transmission", "Fuel_Type_gr"), v)  # autres variables
+  r2_j <- summary(lm(reformulate(autres, response = v), data = data))$r.squared               # R² de v sur les autres
+  1 / (1 - r2_j)                                                                              # VIF
+})
+
+# Tableau des VIF
+tibble(Variable = names(vif), VIF = fr(vif, 2)) %>%
+  kable(align = "lr", caption = "Facteurs d'inflation de la variance", booktabs = TRUE)
+```
+
+**Qualité globale.** Le modèle explique `r fr(100 * r2_multiple, 1)` % de la variance du log-prix ($R^2 = `r fr(r2_multiple, 3)`$, $R^2$ ajusté `r fr(r2aj_multiple, 3)`), contre `r fr(100 * r2_simple, 0)` % pour la puissance seule. L'écart-type résiduel passe de `r fr(sigma_simple, 2)` à `r fr(sigma_multiple, 2)` : l'erreur typique sur le prix est maintenant d'un facteur $e^{`r fr(sigma_multiple, 2)`} = `r fr(exp(sigma_multiple), 2)`$, soit environ `r fr(100 * (exp(sigma_multiple) - 1), 0)` %. Tous les coefficients sont significatifs (p-values inférieures à 0,0001).
+
+**Interprétation** (chaque coefficient s'interprète « toutes choses égales par ailleurs » : les autres variables étant fixées) :
+
+- **Âge** : chaque année de plus multiplie le prix par $e^{`r fr(b["Age"], 4)`} = `r fr(exp(b["Age"]), 3)`$, soit une baisse d'environ `r fr(100 * (1 - exp(b["Age"])), 1)` %.
+- **Kilométrage** : 10 000 km de plus multiplient le prix par `r fr(exp(1e4 * b["Kilometer"]), 3)`, soit une baisse d'environ `r fr(100 * (1 - exp(1e4 * b["Kilometer"])), 1)` %. L'effet est faible, une part de l'effet du kilométrage étant déjà portée par l'âge (corrélation de `r fr(cor(data$Age, data$Kilometer), 2)` entre les deux).
+- **Puissance** : 10 bhp de plus multiplient le prix par `r fr(exp(10 * b["Max_Power_bhp"]), 2)`, soit une hausse d'environ `r fr(100 * (exp(10 * b["Max_Power_bhp"]) - 1), 0)` %. Cet effet est plus faible que dans le modèle simple (`r fr(100 * (exp(10 * pente_simple) - 1), 0)` % pour 10 bhp) : dans le modèle simple, la puissance « absorbait » en partie l'effet de la boîte de vitesses, les voitures puissantes étant plus souvent automatiques (section précédente) : en ajoutant seulement la boîte au modèle simple, la pente tombe déjà de `r fr(pente_simple, 5)` à `r fr(coef(lm(Log_Price ~ Max_Power_bhp + Transmission, data = data))[2], 5)`.
+- **Boîte automatique** : à âge, kilométrage, puissance et carburant égaux, une voiture automatique est `r fr(100 * (exp(b["TransmissionAutomatic"]) - 1), 0)` % plus chère qu'une manuelle.
+- **Carburant** : une voiture à essence est `r fr(100 * (1 - exp(b["Fuel_Type_grPetrol"])), 0)` % moins chère qu'une voiture diesel équivalente ; pour la modalité « Autre », la différence est de `r fr(100 * (1 - exp(b["Fuel_Type_grAutre"])), 0)` %, mais elle est estimée sur seulement `r sum(data$Fuel_Type_gr == "Autre")` voitures.
+
+La constante n'a pas d'interprétation concrète (voiture neuve de puissance nulle).
+
+**Multicolinéarité.** Le VIF d'une variable est $1/(1 - R_j^2)$, où $R_j^2$ est le $R^2$ de sa régression sur les autres variables explicatives : il vaut 1 si elle n'est liée à aucune. Les trois VIF sont compris entre `r fr(min(vif), 2)` et `r fr(max(vif), 2)`, bien en dessous de la valeur habituelle d'alerte de 5 : les coefficients sont estimés de façon stable. Ce choix a été fait précisément pour cela : nous avions écarté la cylindrée, trop liée à la puissance.
+
+**Significativité et importance pratique.** Avec `r nrow(data)` voitures, un effet même très petit est déclaré significatif : une p-value inférieure à 0,0001 dit seulement que l'effet n'est pas nul, pas qu'il est important. Pour juger l'importance, comparons l'effet d'une variation d'un écart-type de chaque variable quantitative (même échelle de comparaison pour toutes) :
+
+```{r importance-pratique}
+# Effet sur le prix d'une hausse d'un écart-type de chaque variable quantitative : exp(coefficient x écart-type) - 1
+vq <- c("Age", "Kilometer", "Max_Power_bhp")                                   # variables quantitatives du modèle
+imp <- sapply(vq, function(v) unname(100 * (exp(b[v] * sigma_n(data[[v]])) - 1)))   # effet en % d'un écart-type
+tibble(Variable = vq,
+       `Écart-type` = fr(sapply(vq, function(v) sigma_n(data[[v]])), 1),
+       `Effet sur le prix (%)` = fr(imp, 1)) %>%
+  kable(align = "lrr", caption = "Effet d'une variation d'un écart-type", booktabs = TRUE)
+```
+
+Une variation d'un écart-type de la puissance change le prix de `r fr(imp["Max_Power_bhp"], 0)` % et celle de l'âge de `r fr(imp["Age"], 0)` %, alors que celle du kilométrage ne le change que de `r fr(imp["Kilometer"], 0)` % : le kilométrage est statistiquement significatif mais d'importance pratique bien moindre, une fois l'âge pris en compte. À l'inverse, les effets de la boîte et du carburant (plus de 30 %) sont à la fois significatifs et importants.
+
+Ces coefficients décrivent des associations : ils ne prouvent pas que la boîte automatique fait monter le prix, car l'automatique peut aussi accompagner d'autres équipements non observés.
+
+## Analyse des résidus
+
+```{r diag-multiple}
+# Graphiques diagnostiques du modèle multiple (même fonction que pour le modèle simple)
+diag_multiple <- graphiques_diagnostics(modele_multiple, data)
+```
+
+```{r diag-multiple-1}
+# Graphique 1 : résidus en fonction des valeurs ajustées
+diag_multiple[[1]]
+```
+
+```{r diag-multiple-2}
+# Graphique 2 : QQ-plot des résidus standardisés
+diag_multiple[[2]]
+```
+
+```{r diag-multiple-3}
+# Graphique 3 : scale-location
+diag_multiple[[3]]
+```
+
+```{r diag-multiple-4}
+# Graphique 4 : distance de Cook
+diag_multiple[[4]]
+```
+
+```{r diag-multiple-5}
+# Graphique 5 : résidus standardisés et effet levier
+diag_multiple[[5]]
+```
+
+**Linéarité et variance.** Les résidus sont bien centrés sur 0 pour les valeurs ajustées inférieures à 15,5 et la courbe lissée est presque plate : le modèle est correctement ajusté pour la grande majorité des voitures. Les résidus sont compris entre `r fr(min(resid(modele_multiple)), 1)` et `r fr(max(resid(modele_multiple)), 1)`, contre `r fr(min(resid(modele_simple)), 1)` à `r fr(max(resid(modele_simple)), 1)` pour le modèle simple. La courbe redescend toutefois pour les valeurs ajustées supérieures à 16 (voitures de luxe, peu nombreuses), et le scale-location remonte à droite : la dispersion est un peu plus grande pour les voitures les plus chères. Le défaut observé dans le modèle simple est atténué mais non supprimé.
+
+**Normalité.** Le QQ-plot est aligné sur la droite dans sa partie centrale. Les queues sont plus lourdes que celles d'une loi normale, surtout à gauche, avec quelques résidus standardisés inférieurs à $-4$ : ce sont des voitures dont le prix est bien inférieur à celui prédit. L'hypothèse de normalité n'est qu'approximativement satisfaite.
+
+**Influence.** La plus grande distance de Cook est de `r fr(max(cooks.distance(modele_multiple)), 2)`, bien plus petite que dans le modèle simple (`r fr(max(cooks.distance(modele_simple)), 2)`) et inférieure à 1. Le graphique résidus-levier montre trois voitures de levier élevé et de résidu standardisé proche de $-6$. Voici les cinq plus grands résidus standardisés en valeur absolue.
+
+```{r grands-residus}
+# Les cinq voitures dont le résidu standardisé est le plus grand en valeur absolue
+data %>%
+  mutate(Residu_std = rstandard(modele_multiple),                          # résidu standardisé
+         Prix_predit = exp(fitted(modele_multiple))) %>%                   # prix prédit par le modèle
+  arrange(desc(abs(Residu_std))) %>%                                       # tri par résidu décroissant
+  slice(1:5) %>%                                                           # cinq premières
+  transmute(Marque = Make, Modèle = Model, Année = as.character(Year),
+            `Prix réel` = fr(Price, 0), `Prix prédit` = fr(Prix_predit, 0),
+            `Résidu std` = fr(Residu_std, 1)) %>%
+  kable(align = "lllrrr", caption = "Voitures les plus mal ajustées par le modèle multiple", booktabs = TRUE)
+```
+
+Le tableau montre deux types d'erreurs. Trois voitures de luxe très puissantes ont un prix réel nettement inférieur au prix prédit (Porsche Cayenne Turbo, Mercedes S 500, Ferrari 488 GTB : la Ferrari est prédite à plus de cinq fois son prix). À l'inverse, une Toyota Vellfire Hybrid et une Range Rover sont bien plus chères que prévu ; nos variables ne décrivent pas ce qui fait leur prix (équipement, positionnement de gamme).
+
+**Conclusion.** Le modèle multiple est bien meilleur que le modèle simple et convient pour les voitures courantes. Pour les voitures de luxe, l'écart entre prix réel et prix prédit peut être important : nous ne les retirons pas, car ce sont des voitures réelles, mais nous limitons nos conclusions aux voitures usuelles. Le $R^2$ est calculé sur les données qui ont servi à ajuster le modèle ; nous n'avons pas évalué la qualité de prédiction sur des voitures non utilisées pour l'ajustement, ce qui sort du cours.
+
+# Analyse en composantes principales
+
+L'ACP résume un grand nombre de variables quantitatives corrélées par quelques axes (composantes principales) qui conservent le plus possible de la variabilité des données. Le cours n'en présente que l'objectif (tableau de $n$ individus et $p$ variables) ; les calculs ci-dessous sont les calculs standards de l'ACP : diagonalisation de la matrice de corrélation, dont les valeurs propres mesurent la variabilité portée par chaque axe.
+
+## Variables retenues et centrage-réduction
+
+Nous retenons les `r 10` variables quantitatives continues du jeu de données (l'année est représentée par l'âge). Elles ont des unités très différentes (roupies, kilomètres, millimètres) : nous les **centrons et les réduisons** pour qu'aucune ne domine à cause de son unité. L'ACP est alors faite sur la matrice de corrélation.
+
+```{r acp-donnees}
+# Variables quantitatives actives de l'ACP
+vars_acp <- c("Log_Price", "Age", "Kilometer", "Engine", "Max_Power_bhp", "Max_Torque_Nm",
+              "Length", "Width", "Height", "Fuel_Tank_Capacity")
+
+# Tableau centré-réduit (écart-type du cours : division par n)
+Z <- sapply(vars_acp, function(v) (data[[v]] - mean(data[[v]])) / sigma_n(data[[v]]))
+rownames(Z) <- seq_len(nrow(Z))                           # numéro de ligne = identifiant de la voiture
+
+# Matrice de corrélation et diagonalisation
+R <- cor(data[, vars_acp])                                # matrice de corrélation
+dec <- eigen(R)                                           # valeurs et vecteurs propres
+valeurs_propres <- dec$values                             # valeurs propres (variance de chaque axe)
+vecteurs_propres <- dec$vectors                           # vecteurs propres (directions des axes)
+part_inertie <- 100 * valeurs_propres / sum(valeurs_propres)   # part de variance de chaque axe (%)
+```
+
+## Choix du nombre d'axes
+
+```{r eboulis}
+# Tableau et éboulis des valeurs propres
+tibble(Axe = 1:length(valeurs_propres), Valeur_propre = valeurs_propres,
+       Part = part_inertie, Cumul = cumsum(part_inertie)) %>%
+  ggplot() +
+  aes(x = Axe, y = Valeur_propre) +                                       # valeur propre de chaque axe
+  geom_col(fill = "#4477AA", colour = "black") +                          # barres
+  geom_line() + geom_point() +                                            # ligne reliant les valeurs propres
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "red") +       # seuil de Kaiser (valeur propre = 1)
+  scale_x_continuous(breaks = 1:10) +                                     # un repère par axe
+  labs(title = "Éboulis des valeurs propres", subtitle = "Pointillés : seuil de 1 (critère de Kaiser)",
+       x = "Axe", y = "Valeur propre")                                    # titres
+
+# Tableau des parts de variance
+tibble(Axe = 1:4, `Valeur propre` = fr(valeurs_propres[1:4], 2),
+       `Variance (%)` = fr(part_inertie[1:4], 1), `Cumul (%)` = fr(cumsum(part_inertie)[1:4], 1)) %>%
+  kable(align = "rrrr", caption = "Quatre premiers axes de l'ACP", booktabs = TRUE)
+```
+
+Le premier axe porte à lui seul `r fr(part_inertie[1], 1)` % de la variance totale ; les deux premiers en portent `r fr(sum(part_inertie[1:2]), 1)` %. Le critère de Kaiser consiste à garder les axes dont la valeur propre dépasse 1, c'est-à-dire ceux qui résument plus qu'une variable d'origine. Il retient ici **trois axes** : les valeurs propres des axes 1 et 2 sont nettement supérieures à 1, et celle de l'axe 3 (`r fr(valeurs_propres[3], 3)`) est à peine au-dessus du seuil ; cet axe n'ajoute que `r fr(part_inertie[3], 0)` % de variance. L'éboulis montre une rupture nette après l'axe 1, puis une décroissance régulière. Nous privilégions donc l'interprétation du **plan des axes 1 et 2**, qui conserve `r fr(sum(part_inertie[1:2]), 1)` % de la variance : un résumé de dix variables par deux axes. L'axe 3 n'est pas ignoré : nous verrons plus bas qu'il correspond presque uniquement à la hauteur (`Height`), mal représentée dans le premier plan.
+
+## Cercle des corrélations
+
+```{r acp-cercle}
+# Coordonnées des variables : corrélation de chaque variable avec chaque axe
+coord_var <- sweep(vecteurs_propres, 2, sqrt(valeurs_propres), "*")     # vecteur propre x racine de la valeur propre
+rownames(coord_var) <- vars_acp                                         # noms des variables
+
+# Cercle de rayon 1
+cercle <- tibble(t = seq(0, 2 * pi, length.out = 200)) %>% mutate(x = cos(t), y = sin(t))
+
+# Graphique du cercle des corrélations (axes 1 et 2)
+tibble(Variable = vars_acp, A1 = coord_var[, 1], A2 = coord_var[, 2]) %>%
+  ggplot() +
+  geom_path(data = cercle, aes(x = x, y = y)) +                           # cercle unité
+  geom_hline(yintercept = 0, linetype = "dashed") +                       # axe horizontal
+  geom_vline(xintercept = 0, linetype = "dashed") +                       # axe vertical
+  geom_segment(aes(x = 0, y = 0, xend = A1, yend = A2), colour = "#4477AA",
+               arrow = arrow(length = unit(0.2, "cm"))) +                 # flèche de chaque variable
+  geom_text_repel(aes(x = A1, y = A2, label = Variable), size = 3.5) +    # nom des variables
+  coord_fixed() +                                                         # repère orthonormé
+  labs(title = "Cercle des corrélations",
+       x = paste0("Axe 1 (", fr(part_inertie[1], 1), " %)"),
+       y = paste0("Axe 2 (", fr(part_inertie[2], 1), " %)"))              # titres
+```
+
+```{r acp-contributions}
+# Contribution de chaque variable à chaque axe (en %) : carré de la coordonnée / valeur propre
+contrib <- 100 * sweep(coord_var^2, 2, valeurs_propres, "/")
+
+# Qualité de représentation de chaque variable sur le plan 1-2 : cos² = somme des carrés des coordonnées
+cos2_12 <- coord_var[, 1]^2 + coord_var[, 2]^2
+
+# Tableau
+tibble(Variable = vars_acp, `Corr. axe 1` = fr(coord_var[, 1], 2), `Corr. axe 2` = fr(coord_var[, 2], 2),
+       `Contrib. axe 1 (%)` = fr(contrib[, 1], 1), `Contrib. axe 2 (%)` = fr(contrib[, 2], 1),
+       `cos² plan 1-2` = fr(cos2_12, 2)) %>%
+  kable(align = "lrrrrr", caption = "Variables dans le plan factoriel 1-2", booktabs = TRUE)
+```
+
+Le cercle représente les corrélations des variables avec les deux axes : plus une flèche est longue (proche du cercle), mieux la variable est représentée dans ce plan, ce que mesure le $\cos^2$. Deux flèches proches sont corrélées positivement, deux flèches opposées négativement, deux flèches perpendiculaires ne sont pas corrélées. On ne lit que les variables bien représentées. Il ne faut pas confondre deux notions : la **contribution** d'une variable à un axe (sa part dans la construction de l'axe) et sa **qualité de représentation** dans le plan, mesurée par le $\cos^2$ (à quel point sa flèche est fidèle à la variable réelle).
+
+**Axe 1** (`r fr(part_inertie[1], 1)` %) : sept variables y sont corrélées positivement (de 0,89 à 0,95) : le log-prix, la cylindrée, la puissance, le couple, la longueur, la largeur et le réservoir. Chacune contribue pour 13 à 15 % à l'axe : c'est un axe général de **taille, puissance et prix**. Une voiture à droite est grande, puissante, chère ; une voiture à gauche est petite, peu puissante, bon marché.
+
+**Axe 2** (`r fr(part_inertie[2], 1)` %) : il est défini presque uniquement par l'âge (corrélation `r fr(coord_var["Age", 2], 2)`) et le kilométrage (`r fr(coord_var["Kilometer", 2], 2)`), qui contribuent à eux deux pour `r fr(contrib["Age", 2] + contrib["Kilometer", 2], 0)` % de l'axe : c'est un axe d'**usure**. Une voiture en bas du plan est ancienne et a beaucoup roulé ; une voiture en haut est récente. Ces deux flèches sont presque perpendiculaires aux variables de l'axe 1 : l'usure est peu liée à la taille. Le log-prix a une coordonnée positive sur l'axe 2 (`r fr(coord_var["Log_Price", 2], 2)`), cohérente avec le fait qu'une voiture plus usée est moins chère.
+
+**La hauteur** est mal représentée dans ce plan ($\cos^2 = `r fr(cos2_12["Height"], 2)`$) : elle est peu liée aux autres variables (sa corrélation avec chacune des neuf autres ne dépasse pas `r fr(max(abs(R["Height", rownames(R) != "Height"])), 2)`) et se retrouve surtout sur l'axe 3 (corrélation `r fr(coord_var["Height", 3], 2)`). Nous ne la commentons pas dans ce plan.
+
+## Projection des individus
+
+```{r acp-individus}
+# Coordonnées des individus sur les axes : tableau centré-réduit x vecteurs propres
+coord_ind <- Z %*% vecteurs_propres
+acp_ind <- tibble(A1 = coord_ind[, 1], A2 = coord_ind[, 2], Make = data$Make, Model = data$Model,  # axes 1-2 et identité
+                  Log_Price = data$Log_Price)
+
+# Nuage des individus coloré par le log-prix (variable la plus corrélée à l'axe 1)
+ggplot(acp_ind) +
+  aes(x = A1, y = A2, colour = Log_Price) +                                  # axes 1 et 2, couleur = log-prix
+  geom_point(alpha = 0.6) +                                                  # un point par voiture
+  geom_hline(yintercept = 0, linetype = "dashed") +                          # axe horizontal
+  geom_vline(xintercept = 0, linetype = "dashed") +                          # axe vertical
+  scale_colour_viridis_c() +                                                 # palette continue
+  labs(title = "Projection des voitures sur le plan 1-2", colour = "Log-prix",
+       x = paste0("Axe 1 (", fr(part_inertie[1], 1), " %)"),
+       y = paste0("Axe 2 (", fr(part_inertie[2], 1), " %)"))                 # titres
+```
+
+```{r acp-extremes}
+# Les voitures les plus éloignées du centre du plan 1-2 (contribution la plus forte)
+acp_ind %>%
+  mutate(Distance = sqrt(A1^2 + A2^2)) %>%                                   # distance à l'origine
+  arrange(desc(Distance)) %>%                                                # tri décroissant
+  slice(1:6) %>%                                                             # six premières
+  transmute(Marque = Make, Modèle = Model, `Axe 1` = fr(A1, 1), `Axe 2` = fr(A2, 1)) %>%
+  kable(align = "llrr", caption = "Voitures les plus excentrées dans le plan 1-2", booktabs = TRUE)
+```
+
+Le nuage se lit avec les axes : les voitures à droite sont grandes, puissantes et chères, celles du bas sont anciennes et très utilisées. La couleur confirme la lecture de l'axe 1 : le log-prix augmente régulièrement de gauche (violet) à droite (jaune). La majorité des voitures est concentrée à gauche, et la partie droite du nuage est très étalée : c'est la même asymétrie que celle du prix.
+
+Les voitures les plus excentrées sont des voitures de luxe : trois Rolls-Royce Ghost (coordonnée sur l'axe 1 supérieure à 10), une Ferrari 488 GTB, une Porsche Cayenne Turbo et une Mercedes-Maybach S 560. Elles sont à la fois très grandes, très puissantes et très chères, et ne ressemblent à aucune voiture courante. Elles pèsent fortement sur les axes, comme sur la régression : nous les gardons car ce sont des voitures réelles, et nous gardons à l'esprit que l'ACP décrit surtout les différences entre voitures courantes et voitures de luxe.
+
+# Classification non supervisée
+
+Nous cherchons des groupes de voitures qui se ressemblent, à partir des mêmes dix variables centrées-réduites que pour l'ACP. Ces méthodes ne figurent pas dans le cours ; nous les utilisons car elles sont demandées. Le principe commun est de regrouper des voitures proches au sens de la distance euclidienne, calculée simultanément sur les dix variables. Nous mesurons la qualité d'une partition par la part de variance expliquée par les groupes, $V_{inter}/V_{totale}$, la même quantité que le rapport de corrélation vu en qualitative × quantitative.
+
+## Classification ascendante hiérarchique (CAH)
+
+On part de chaque voiture seule dans son groupe, puis on fusionne à chaque étape les deux groupes dont la fusion augmente le moins la variance intra-groupe (critère de Ward). On obtient un arbre (dendrogramme) qu'on coupe à la hauteur voulue.
+
+```{r cah}
+# Matrice des distances euclidiennes entre voitures (variables centrées-réduites)
+distances <- dist(Z)
+
+# CAH avec le critère de Ward
+cah <- hclust(distances, method = "ward.D2")
+
+# Inertie totale (somme des carrés des distances au centre ; le centre est 0 car Z est centré)
+inertie_totale <- sum(Z^2)
+
+# Part de variance expliquée par la partition en k groupes, de 1 à 10 (CAH)
+part_expliquee_cah <- sapply(1:10, function(k) {
+  groupes <- cutree(cah, k = k)                                             # partition en k groupes
+  intra <- sum(sapply(split(as.data.frame(Z), groupes),                     # inertie intra : somme sur les groupes
+                      function(g) sum(scale(g, scale = FALSE)^2)))          # des carrés des écarts à la moyenne du groupe
+  100 * (1 - intra / inertie_totale)                                        # part expliquée en %
+})
+
+# Graphique : part de variance expliquée selon le nombre de groupes
+tibble(k = 1:10, part = part_expliquee_cah) %>%
+  ggplot() +
+  aes(x = k, y = part) +                                                    # k en abscisse
+  geom_line() + geom_point() +                                              # courbe
+  scale_x_continuous(breaks = 1:10) +                                       # un repère par valeur de k
+  labs(title = "CAH : variance expliquée selon le nombre de groupes",
+       x = "Nombre de groupes k", y = "Variance expliquée (%)")             # titres
+```
+
+La part de variance expliquée croît avec le nombre de groupes (elle vaut 100 % si chaque voiture est seule). Le plus grand gain est obtenu en passant de 1 à 2 groupes (`r fr(part_expliquee_cah[2], 1)` %), puis le gain est de l'ordre de 5 points par groupe supplémentaire (`r fr(part_expliquee_cah[3], 1)` % pour 3 groupes, `r fr(part_expliquee_cah[4], 1)` % pour 4, `r fr(part_expliquee_cah[5], 1)` % pour 5, `r fr(part_expliquee_cah[6], 1)` % pour 6). Il n'y a donc pas de « coude » net après 2 groupes. Le dendrogramme confirme que la première coupure (hauteur `r fr(rev(cah$height)[1], 0)`) est de loin la plus grande, les suivantes étant de hauteur `r fr(rev(cah$height)[2], 0)`, `r fr(rev(cah$height)[3], 0)`, `r fr(rev(cah$height)[4], 0)`.
+
+**Choix de** $k = 4$. Il s'agit d'un compromis, que nous assumons : 2 groupes séparent seulement les voitures courantes du reste, et ne distinguent pas les voitures haut de gamme les plus extrêmes ; au-delà de 4 groupes, chaque groupe supplémentaire n'apporte que 4 à 5 points de variance expliquée, un gain qui ne justifie pas de multiplier les groupes à décrire. Un choix de 3 ou de 5 groupes serait aussi défendable ; les profils des quatre groupes (ci-dessous) sont distincts et lisibles.
+
+```{r dendrogramme}
+# Nombre de groupes retenu
+k_retenu <- 4
+
+# Fonction qui construit le dendrogramme avec ggplot2 à partir d'un objet hclust
+# (seule la structure des fusions est dessinée : 1 800 feuilles ne sont pas lisibles)
+segments_dendro <- function(h) {
+  n_obs <- length(h$order)                             # nombre de feuilles
+  pos <- numeric(n_obs); pos[h$order] <- seq_len(n_obs)   # position horizontale de chaque feuille
+  x_noeud <- numeric(n_obs - 1); y_noeud <- h$height   # position des fusions
+  seg <- list()                                        # liste des segments
+  coord <- function(i) if (i < 0) c(pos[-i], 0) else c(x_noeud[i], y_noeud[i])   # coordonnées d'un fils
+  for (i in seq_len(n_obs - 1)) {                      # pour chaque fusion
+    a <- coord(h$merge[i, 1]); b <- coord(h$merge[i, 2])   # coordonnées des deux fils
+    x_noeud[i] <- (a[1] + b[1]) / 2                    # le noeud est placé au milieu des deux fils
+    seg[[i]] <- tibble(x = c(a[1], a[1], b[1]), xend = c(a[1], b[1], b[1]),
+                       y = c(a[2], y_noeud[i], y_noeud[i]), yend = c(y_noeud[i], y_noeud[i], b[2]))
+  }
+  bind_rows(seg)                                       # tous les segments dans un tableau
+}
+
+# Tracé du dendrogramme avec la ligne de coupe à k = 4 groupes
+hauteur_coupe <- mean(rev(cah$height)[(k_retenu - 1):k_retenu])   # entre la (k-1)-ième et la k-ième plus grande fusion
+ggplot(segments_dendro(cah)) +
+  geom_segment(aes(x = x, xend = xend, y = y, yend = yend)) +                         # branches
+  geom_hline(yintercept = hauteur_coupe, linetype = "dashed", colour = "red") +       # coupe
+  labs(title = "Dendrogramme de la CAH (critère de Ward)",
+       subtitle = paste0("Pointillés rouges : coupe en ", k_retenu, " groupes"),
+       x = "Voitures (feuilles non étiquetées)", y = "Hauteur de fusion") +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())               # pas de graduation horizontale
+```
+
+```{r cah-groupes}
+# Appartenance de chaque voiture à un groupe de la CAH (numérotation par ordre de taille décroissante)
+groupe_cah <- cutree(cah, k = k_retenu)                                    # groupes bruts
+ordre <- order(table(groupe_cah), decreasing = TRUE)                       # groupes du plus gros au plus petit
+groupe_cah <- factor(match(groupe_cah, ordre))                             # renumérotation
+data$Groupe_CAH <- groupe_cah                                              # ajout au tableau de données
+
+# Profil des groupes : moyenne des variables d'origine, effectif et marques les plus fréquentes
+profil_cah <- data %>%
+  group_by(Groupe_CAH) %>%                                                 # un groupe par classe
+  summarise(Effectif = n(), across(all_of(c("Price", "Age", "Kilometer", "Engine", "Max_Power_bhp", "Length", "Height")),
+                                   ~ mean(.x)), `Part de boîtes manuelles (%)` = 100 * mean(Transmission == "Manual"))
+# Fonctions de lecture du tableau des profils (texte formaté / nombre)
+p_cah <- function(g, v) fr(profil_cah[[v]][g], 0)
+p_cah_num <- function(g, v) profil_cah[[v]][g]  # version numérique
+
+profil_cah %>%
+  mutate(across(-Groupe_CAH, ~ fr(.x, 0))) %>%                             # mise en forme
+  kable(align = "lrrrrrrrr", caption = "CAH : moyennes par groupe", booktabs = TRUE)
+
+# Marques les plus fréquentes dans chaque groupe
+data %>%
+  count(Groupe_CAH, Make) %>%                                              # effectif marque x groupe
+  group_by(Groupe_CAH) %>%                                                 # dans chaque groupe
+  slice_max(n, n = 3, with_ties = FALSE) %>%                               # trois premières marques
+  summarise(`Marques les plus fréquentes` = paste0(Make, " (", n, ")", collapse = ", ")) %>%
+  kable(align = "ll", caption = "CAH : marques les plus fréquentes par groupe", booktabs = TRUE)
+```
+
+```{r cah-plan}
+# Nuage des voitures dans le plan 1-2 de l'ACP, colorées par groupe de la CAH
+acp_ind %>%
+  mutate(Groupe = data$Groupe_CAH) %>%                                     # groupe de chaque voiture
+  ggplot() +
+  aes(x = A1, y = A2, colour = Groupe) +                                   # couleur = groupe
+  geom_point(alpha = 0.6) +                                                # un point par voiture
+  labs(title = "Groupes de la CAH dans le plan 1-2 de l'ACP",
+       x = paste0("Axe 1 (", fr(part_inertie[1], 1), " %)"),
+       y = paste0("Axe 2 (", fr(part_inertie[2], 1), " %)"))               # titres
+```
+
+Nous décrivons chaque groupe par les moyennes de ses voitures et par ses marques les plus fréquentes ; nous ne leur donnons pas de nom que les données ne permettent pas de justifier.
+
+- **Groupe 1** (`r p_cah(1, "Effectif")` voitures, `r fr(100 * p_cah_num(1, "Effectif") / nrow(data), 0)` % de l'échantillon) : voitures bon marché (prix moyen `r p_cah(1, "Price")` INR), peu puissantes (`r p_cah(1, "Max_Power_bhp")` bhp), les plus courtes (`r p_cah(1, "Length")` mm), à `r p_cah(1, "Part de boîtes manuelles (%)")` % manuelles ; marques : Maruti Suzuki, Hyundai, Honda. Ce sont les voitures courantes du marché.
+- **Groupe 2** (`r p_cah(2, "Effectif")` voitures) : voitures chères (`r p_cah(2, "Price")` INR), puissantes (`r p_cah(2, "Max_Power_bhp")` bhp), longues (`r p_cah(2, "Length")` mm), presque toutes automatiques (`r p_cah(2, "Part de boîtes manuelles (%)")` % de manuelles) ; marques : Mercedes-Benz, Audi, BMW.
+- **Groupe 3** (`r p_cah(3, "Effectif")` voitures) : voitures de prix intermédiaire (`r p_cah(3, "Price")` INR), les plus hautes (`r p_cah(3, "Height")` mm contre `r p_cah(1, "Height")` mm pour le groupe 1) et les plus utilisées (`r p_cah(3, "Kilometer")` km), à moteur de grosse cylindrée (`r p_cah(3, "Engine")` cm³) ; marques : Mahindra, Toyota, Tata.
+- **Groupe 4** (`r p_cah(4, "Effectif")` voitures) : voitures haut de gamme les plus chères (`r p_cah(4, "Price")` INR), les plus puissantes (`r p_cah(4, "Max_Power_bhp")` bhp) et les plus grosses cylindrées (`r p_cah(4, "Engine")` cm³), quasiment toutes automatiques ; marques : Mercedes-Benz, Audi, Toyota.
+
+Dans le plan de l'ACP, les groupes sont ordonnés selon l'axe 1 : le groupe 1 à gauche, le groupe 4 à droite. Les groupes 2 et 3 se chevauchent : leur séparation s'appuie en partie sur la hauteur, variable qui n'est pas bien représentée dans ce plan (elle est portée par l'axe 3). La partition est déséquilibrée, le groupe 1 contenant plus de la moitié des voitures.
+
+## Méthode des k-means
+
+On fixe le nombre de groupes $k$ ; on place $k$ centres au hasard, puis on répète : chaque voiture est affectée au centre le plus proche, puis chaque centre est recalculé comme la moyenne de son groupe, jusqu'à stabilisation. Le résultat dépend des centres de départ : nous lançons l'algorithme 25 fois et gardons la meilleure partition.
+
+```{r kmeans-k}
+# Graine pour que les tirages soient reproductibles
+set.seed(123)
+
+# Part de variance expliquée par k-means pour k de 1 à 10
+part_expliquee_km <- sapply(1:10, function(k) {
+  km <- kmeans(Z, centers = k, nstart = 25, iter.max = 50)                 # k-means avec 25 départs aléatoires
+  100 * km$betweenss / km$totss                                            # variance inter / variance totale
+})
+
+# Graphique : comparaison des deux méthodes
+bind_rows(tibble(k = 1:10, part = part_expliquee_cah, Méthode = "CAH"),
+          tibble(k = 1:10, part = part_expliquee_km, Méthode = "k-means")) %>%
+  ggplot() +
+  aes(x = k, y = part, colour = Méthode, shape = Méthode) +                # une courbe par méthode
+  geom_line() + geom_point(size = 2) +                                     # courbes
+  scale_x_continuous(breaks = 1:10) +                                      # un repère par valeur de k
+  labs(title = "Variance expliquée selon le nombre de groupes",
+       x = "Nombre de groupes k", y = "Variance expliquée (%)")            # titres
+```
+
+```{r kmeans-final}
+# k-means avec le même nombre de groupes que la CAH
+set.seed(123)
+km <- kmeans(Z, centers = k_retenu, nstart = 25, iter.max = 50)  # partition en k groupes
+
+# Renumérotation des groupes par taille décroissante, comme pour la CAH
+ordre_km <- order(km$size, decreasing = TRUE)
+data$Groupe_KM <- factor(match(km$cluster, ordre_km))  # numéro de groupe de chaque voiture
+
+# Profil des groupes
+data %>%
+  group_by(Groupe_KM) %>%                                                  # un groupe par classe
+  summarise(Effectif = n(), across(all_of(c("Price", "Age", "Kilometer", "Engine", "Max_Power_bhp", "Length", "Height")),
+                                   ~ mean(.x)), `Part de boîtes manuelles (%)` = 100 * mean(Transmission == "Manual")) %>%
+  mutate(across(-Groupe_KM, ~ fr(.x, 0))) %>%                              # mise en forme
+  kable(align = "lrrrrrrrr", caption = "k-means : moyennes par groupe", booktabs = TRUE)
+```
+
+## Comparaison de la CAH et des k-means
+
+```{r comparaison-cah-km}
+# Tableau croisé des deux partitions : les numéros de groupes n'ont pas de sens commun, on regarde le croisement
+croise <- table(CAH = data$Groupe_CAH, `k-means` = data$Groupe_KM)
+kable(addmargins(croise), caption = "Croisement des groupes de la CAH et des k-means", booktabs = TRUE)  # tableau croisé
+
+# Part de voitures classées ensemble par les deux méthodes : pour chaque groupe de CAH, on prend le groupe k-means
+# dominant (en supposant que cette correspondance est une bijection, ce que le tableau permet de vérifier)
+dominant <- apply(croise, 1, which.max)                                    # groupe k-means dominant de chaque groupe CAH
+concordance <- 100 * sum(croise[cbind(1:k_retenu, dominant)]) / sum(croise)  # part de voitures sur la diagonale réordonnée
+bijection <- !anyDuplicated(dominant)                                      # vérifie que deux groupes CAH n'ont pas le même dominant
+
+# Plan factoriel coloré par groupe k-means
+acp_ind %>%
+  mutate(Groupe = data$Groupe_KM) %>%                                      # groupe de chaque voiture
+  ggplot() +
+  aes(x = A1, y = A2, colour = Groupe) +                                   # couleur = groupe
+  geom_point(alpha = 0.6) +                                                # un point par voiture
+  labs(title = "Groupes des k-means dans le plan 1-2 de l'ACP",
+       x = paste0("Axe 1 (", fr(part_inertie[1], 1), " %)"),
+       y = paste0("Axe 2 (", fr(part_inertie[2], 1), " %)"))               # titres
+
+# Variance expliquée finale par chaque méthode pour k = 4
+tibble(Méthode = c("CAH", "k-means"),
+       `Variance expliquée (%)` = fr(c(part_expliquee_cah[k_retenu], part_expliquee_km[k_retenu]), 1)) %>%
+  kable(align = "lr", caption = "Qualité des deux partitions en 4 groupes", booktabs = TRUE)
+```
+
+```{r stabilite}
+# Part de voitures « bien rangées » entre deux partitions : pour chaque groupe de la première, on garde le recouvrement maximal avec la seconde
+pureté <- function(p1, p2) { t <- table(p1, p2); sum(apply(t, 1, max)) / sum(t) }
+
+# Stabilité des k-means : 20 tirages différents des centres de départ (k = 4), comparés à la partition de référence
+refs <- data$Groupe_KM                                                       # partition de référence (graine 123)
+essais <- lapply(1:20, function(i) { set.seed(1000 + i); kmeans(Z, centers = k_retenu, nstart = 25, iter.max = 50) })  # 20 relances
+var_essais <- sapply(essais, function(m) 100 * m$betweenss / m$totss)        # variance expliquée de chaque relance
+pur_essais <- sapply(essais, function(m) 100 * pureté(refs, m$cluster))      # accord avec la partition de référence
+
+# Accord entre la CAH et les k-means pour k = 3, 4 et 5
+accord_k <- sapply(3:5, function(k) {
+  set.seed(123)                                                              # graine fixée
+  100 * pureté(cutree(cah, k = k), kmeans(Z, centers = k, nstart = 25, iter.max = 50)$cluster)
+})
+```
+
+**Stabilité.** Relancée 20 fois avec des centres de départ différents, la méthode des k-means donne une variance expliquée presque identique (entre `r fr(min(var_essais), 1)` % et `r fr(max(var_essais), 1)` %), mais le contenu des groupes n'est pas toujours le même : l'accord avec la partition de référence est en médiane de `r fr(median(pur_essais), 1)` % et descend à `r fr(min(pur_essais), 1)` % dans le pire cas. Le critère est donc stable, mais le découpage des voitures intermédiaires dépend un peu de l'initialisation, ce qui confirme que ces groupes sont moins bien définis que les groupes extrêmes. L'accord entre la CAH et les k-means (chaque groupe de la CAH étant associé à son groupe k-means dominant) est de `r fr(accord_k[1], 1)` % pour 3 groupes, `r fr(accord_k[2], 1)` % pour 4 et `r fr(accord_k[3], 1)` % pour 5. Il diminue quand $k$ augmente, ce qui est naturel (plus de groupes, plus de frontières à placer), mais reste supérieur à 80 % dans les trois cas : le choix de $k$ reste un compromis, sans changer la structure d'ensemble.
+
+**Qualité.** Les deux courbes de variance expliquée sont presque confondues ; pour $k = 4$, les k-means expliquent `r fr(part_expliquee_km[k_retenu], 1)` % de la variance contre `r fr(part_expliquee_cah[k_retenu], 1)` % pour la CAH. C'est attendu : l'algorithme des k-means cherche directement à maximiser ce critère, alors que la CAH fusionne les groupes étape par étape sans jamais revenir sur une fusion.
+
+**Concordance.** Chaque groupe de la CAH a un groupe k-means dominant, et ces quatre correspondances sont deux à deux différentes `r if (bijection) "(groupe 1 avec 1, 2 avec 2, 3 avec 3, 4 avec 4)" else "(sauf exception : voir le tableau)"`. `r fr(concordance, 1)` % des voitures sont classées dans le groupe correspondant par les deux méthodes. La concordance est la plus forte pour les deux extrêmes : `r croise[1, 1]` voitures sur `r sum(croise[1, ])` du groupe 1 de la CAH sont aussi dans le groupe 1 des k-means (voitures courantes), et `r croise[4, 4]` voitures du groupe 4 (haut de gamme) sont communes aux deux méthodes.
+
+**Différence.** Les deux méthodes ne découpent pas de la même façon les groupes intermédiaires. Le groupe 3 des k-means (`r sum(data$Groupe_KM == "3")` voitures) rassemble les voitures anciennes et très utilisées (âge moyen `r fr(mean(data$Age[data$Groupe_KM == "3"]), 0)` ans, `r fr(mean(data$Kilometer[data$Groupe_KM == "3"]), 0)` km), alors que le groupe 3 de la CAH rassemble les voitures hautes. De même le groupe 2 des k-means contient les voitures récentes de gamme supérieure (âge moyen `r fr(mean(data$Age[data$Groupe_KM == "2"]), 0)` ans). Sur le plan factoriel, les k-means découpent les voitures intermédiaires selon l'axe 2 (l'usure), tandis que la CAH les découpe plutôt selon la hauteur.
+
+**Conclusion.** Les deux méthodes s'accordent sur une structure : un grand groupe de voitures courantes, un petit groupe de voitures haut de gamme, et un ensemble intermédiaire dont le découpage dépend de la méthode. Nous ne pouvons pas dire qu'une méthode est la bonne : nous accordons plus de confiance aux groupes communs aux deux, et nous considérons que la répartition des voitures intermédiaires est moins stable. Les k-means dépendent des centres de départ (graine fixée à 123, 25 départs) et le nombre de groupes ($k = 4$) est un choix.
+
+# Conclusion
+
+**Données.** Après suppression de `r n_lignes_na` voitures à valeurs manquantes et de 4 voitures aux valeurs incohérentes, nous avons analysé `r nrow(data)` voitures. Les voitures retirées pour valeurs manquantes sont plutôt anciennes et bon marché : nos résultats concernent des voitures à fiche technique complète.
+
+**Prix.** La distribution du prix est très asymétrique à droite (asymétrie `r fr(asym_prix, 1)`) à cause des voitures de luxe. Le logarithme la rend beaucoup plus symétrique (`r fr(asym_lp, 2)`) et convient mieux à la modélisation.
+
+**Régression simple.** La puissance explique `r fr(100 * r2_simple, 0)` % de la variance du log-prix, mais le modèle n'est pas valide pour les voitures les plus puissantes (non-linéarité, variance croissante, queues lourdes).
+
+**Variables qualitatives.** La boîte de vitesses et les roues motrices sont liées ($T_n = `r fr(stat_chi2, 0)`$, p-value `r fr_p(test_chi2$p.value)`), et les voitures automatiques sont plus puissantes ($\eta^2 = `r fr(eta2, 2)`$).
+
+**Régression multiple.** L'âge, le kilométrage, la puissance, la boîte et le carburant expliquent `r fr(100 * r2_multiple, 0)` % de la variance du log-prix. À autres caractéristiques égales, une voiture perd environ `r fr(100 * (1 - exp(b["Age"])), 0)` % de sa valeur par année, la boîte automatique ajoute environ `r fr(100 * (exp(b["TransmissionAutomatic"]) - 1), 0)` %, et l'essence retire environ `r fr(100 * (1 - exp(b["Fuel_Type_grPetrol"])), 0)` % par rapport au diesel. Le modèle est moins fiable pour le luxe.
+
+**ACP et classification.** Deux axes résument `r fr(sum(part_inertie[1:2]), 0)` % de la variance : la taille-puissance-prix et l'usure. La CAH et les k-means identifient les mêmes voitures courantes et haut de gamme, mais ils ne découpent pas de la même façon les voitures intermédiaires.
+
+**Portée.** Nos conclusions portent sur les annonces de cet échantillon (extraites notamment de CarDekho, avec fiche technique complète), pas sur l'ensemble du marché indien de l'occasion.
+
+**Limites.** (1) Les résultats sont des associations, pas des causes. (2) Le choix de $k = 4$ est un compromis. (3) La qualité des modèles n'a été mesurée que sur les données d'ajustement. (4) Ce sont des prix d'annonce, pas des prix de vente effectifs.
