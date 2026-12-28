@@ -1,0 +1,19 @@
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+
+# Fichiers intermédiaires de la compilation du .Rmd
+*_files/
+*_cache/
+*.knit.md
+*.utf8.md
+*.log
+*.aux
+*.tex
+
+# Dossier créé automatiquement à la compilation (graphiques et tableaux)
+exports/
+
+.DS_Store
